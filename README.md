@@ -5,7 +5,19 @@ chips. It reads a folder with a scene in its own simple format and writes one pi
 
 ![A terrace in the evening sun, rendered with Reevee](docs/images/terrace.jpg)
 
-## Quick start
+## Use it in Blender
+
+You need a Mac with an Apple chip, macOS 15 or later, and Blender 5.2.
+
+1. **[Download Reevee for Blender](https://github.com/Lacuno/reevee/releases/latest)**: take the file `reevee-…-macos-arm64.zip` and leave it zipped. If Safari unpacked it, download it with another browser or
+   switch off "Open safe files after downloading" in Safari's settings.
+2. In Blender: Edit > Preferences > Add-ons, the small arrow at the top right, "Install from Disk", choose the file.
+3. In the Render properties choose Reevee as the render engine and press F12.
+
+What the add-on carries over from Blender and what it does not: [docs/BLENDER.md](docs/BLENDER.md). Please read the [known limits](#known-limits) before you try a very large scene.
+Watch the film about Reevee on [YouTube](https://www.youtube.com/@reevee-yt).
+
+## Build it yourself
 
 You need a Mac with an Apple chip.
 
@@ -26,15 +38,10 @@ target/release/reevee render --scene SCENE_DIR --out OUT_DIR --frames 1-100 --re
 
 The frames are named `frame.0001.jpg` and so on. `target/release/reevee` without arguments lists all options.
 
-## In Blender
-
-With the add-on you choose Reevee as the render engine and press Render: no Terminal, no Rust. You need Blender 5.2 and macOS 15 or later.
-[docs/BLENDER.md](docs/BLENDER.md) shows how to install it and what it carries over. Its sources are in [addon/](addon/README.md).
-
 ## Where scenes come from
 
 From Blender, with the exporter in `exporter/`: [docs/BLENDER.md](docs/BLENDER.md) shows the two commands and lists what is
-carried over. It is a first version.
+carried over. It is a first version. The add-on's sources are in [addon/](addon/README.md).
 
 Any other program can write a scene as well. The format is described in [docs/SCENE_FORMAT.md](docs/SCENE_FORMAT.md), and
 `src/testscene.rs` is a complete example in 240 lines.

@@ -1,0 +1,22 @@
+[package]
+name = "reevee"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A Metal ray-tracing renderer for scenes exported from Blender"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+exr = "1.74.3"
+glam = "0.34.4"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-metal = "0.3.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

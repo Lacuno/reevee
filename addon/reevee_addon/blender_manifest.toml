@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+id = "reevee"
+version = "0.1.0"
+name = "Reevee Render Engine"
+tagline = "Fast ray-traced animation rendering on Macs with Apple chips"
+maintainer = "Christoph Weiler"
+type = "add-on"
+tags = ["Render"]
+blender_version_min = "5.2.0"
+platforms = ["macos-arm64"]
+# The add-on and its exporter. The separate program bin/reevee is MIT; see licenses/.
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 Christoph Weiler"]
+
+[permissions]
+files = "Write the scene and pictures to Blender's temporary folder"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", ".DS_Store", "/*.zip"]

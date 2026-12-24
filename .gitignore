@@ -1,0 +1,7 @@
+/target/
+/examples/house/
+/examples/out/
+__pycache__/
+.DS_Store
+.env
+.env.*

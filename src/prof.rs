@@ -204,13 +204,17 @@ pub fn render_pass(d: &MTLRenderPassDescriptor) {
 /// Commits, waits, and books the time. `what` names a command buffer whose encoders carry no stamps.
 pub fn run(cmd: &Cmd, what: &'static str) {
     if !on() {
+        let foot = crate::book::before();
         cmd.commit();
         cmd.waitUntilCompleted();
+        crate::gpu::check(cmd);
+        crate::book::after(foot, what);
         return;
     }
     with(|p| p.close());
     cmd.commit();
     cmd.waitUntilCompleted();
+    crate::gpu::check(cmd);
     with(|p| {
         let now = Instant::now();
         let wall = (now - p.last).as_secs_f64() * 1e3;
@@ -272,7 +276,7 @@ pub fn send(cmd: &Cmd, what: &'static str) {
 }
 /// `held`: buffers that only a descriptor names, kept until the GPU is done.
 pub fn send_with(cmd: &Cmd, what: &'static str, held: Vec<Buf>) {
-    if on() { run(cmd, what) } else { cmd.commit() }
+    if on() || crate::book::level() > 3 { run(cmd, what) } else { cmd.commit() }
     SENT.with_borrow_mut(|v| v.push((cmd.clone(), held)));
 }
 /// Waits for all that was sent; the GPU ms it took since the last call.

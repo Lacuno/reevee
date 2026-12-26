@@ -22,6 +22,7 @@ TWEEN_SAMPLES = 16                                             # the program can
 AHEAD = 4                                                      # finished pictures that may wait for Blender
 reports = {}                                                   # scene name -> list of lines
 last_log = [""]
+SMALLER = "Try a smaller picture or fewer objects."
 
 
 class Stopped(Exception):
@@ -82,7 +83,7 @@ class Process:
 
     def __init__(self, cmd, folder):
         env = dict(os.environ, TMPDIR=folder)
-        for k in [k for k in env if k.startswith(("ZIEGEL_", "REEVEE_"))]:
+        for k in [k for k in env if k.startswith("REEVEE_")]:
             del env[k]
         self.lines, self.lock = [], threading.Lock()
         try:
@@ -152,6 +153,7 @@ class Job:
         except OSError as e:
             raise Failed(save_failed(e)) from None
         self.proc, self.error, self.exported, self.fetched = None, None, False, 0
+        self.warning, self.warned = None, False                 # a sentence about the memory, and whether the user has read it
         self.notes = notes_from(scene, layer)
 
     def close(self):
@@ -190,7 +192,7 @@ class Job:
         self.proc = None
         os.remove(copy)
         if code or not os.path.isfile(os.path.join(self.out, "tracks.json")):
-            raise Failed(export_failed(code, text))
+            raise Failed(export_failed(code, text, self.out))
         self.notes += [x.removeprefix("ADDON-NOTE ") for x in text.splitlines() if x.startswith("ADDON-NOTE ")]
         reports[self.scene] = self.report()
         self.exported = True
@@ -235,17 +237,33 @@ class Job:
             path = os.path.join(self.pictures, f"frame.{frame:04}.exr")
             while True:
                 code = self.proc.ended()                       # asked before the look at the file
+                self.look_at_memory(self.proc.text())
                 if os.path.isfile(path):                       # (it gets this name when it is whole)
                     return path
                 if code is not None:
                     raise Failed(render_failed(code, self.proc.text()))
                 if stop():
                     raise Stopped
-                tell(*stage(self.proc.text()))
+                what, part = stage(self.proc.text())
+                tell(what + (". Memory is tight: this can take long" if self.warning else ""), part)
                 time.sleep(0.03)
         except Failed as e:
             self.error = str(e)
             raise
+
+    def look_at_memory(self, text):
+        """The program says before the first picture what it needs. If that is tight, the user reads it, also in the panel."""
+        if self.warning is None and (w := memory_warning(text)):
+            self.warning = w
+            reports.setdefault(self.scene, []).append(w)
+
+
+def memory_warning(text):
+    m = re.search(r"^warning: memory: .*?about ([\d.]+)(?: to ([\d.]+))? GB, and ([\d.]+) GB", text, re.M)
+    if not m:
+        return None
+    need = f"{m[1]} to {m[2]}" if m[2] else m[1]
+    return f"This render needs about {need} GB of memory, and the graphics chip can use {m[3]} GB. It may be very slow or stop. {SMALLER}"
 
 
 def stage(text):
@@ -272,13 +290,20 @@ def notes_from(scene, layer):
     return out
 
 
-def export_failed(code, text):
+def export_failed(code, text, folder):
+    text = re.sub(r" Details: .*error\.txt$", "", text, flags=re.M)   # (the file named there is deleted with the folder)
     last_log[0] = text
+    try:                                                       # the exporter's own account of the error: its folder is deleted in a moment
+        with open(os.path.join(folder, "error.txt"), encoding="utf-8") as f:
+            last_log[0] = f.read().rstrip() + "\n\nWhat the export said before:\n" + text
+    except OSError:
+        pass
     if "No space left" in text or "os error 28" in text:
         return "The disk is full: the scene could not be prepared for Reevee."
     m = re.search(r"The export stopped\. (.*)", text)
-    if m and m[1].strip() and "Traceback" not in m[1]:
-        return m[1].strip()
+    why = m[1].strip() if m else ""
+    if why and "Traceback" not in why:
+        return why + (" 'Show Details' in the Reevee panel has the text for the report." if "Please report it" in why else "")
     if "MemoryError" in text or code == -signal.SIGKILL:
         return "Preparing the scene was stopped from outside. Perhaps the memory ran out."
     if "Traceback" in text:
@@ -297,9 +322,23 @@ def render_failed(code, text):
         return "The disk is full: Reevee could not write its pictures."
     if "shader compile" in why or "pipeline" in why:
         return "Reevee cannot draw one of this scene's materials. 'Show Details' in the Reevee panel says more."
-    if code == -signal.SIGKILL or "memory" in why.lower():
-        return "Reevee was stopped from outside. Perhaps the memory ran out: try a smaller picture or fewer objects."
-    if why and len(why) < 200 and "/" not in why:
+    if why.startswith("the GPU stopped the work"):             # (the program checks every piece of work it gives to the graphics chip)
+        if "memory" in why.lower():
+            return "The graphics chip ran out of memory, so this picture was not finished. Try a smaller picture or fewer objects, and close other programs that use much memory."
+        return "The graphics chip stopped in the middle of this picture, so it was not finished. Please render again. If it stops again, try a smaller picture or fewer samples."
+    m = re.search(r"\bneeds? ([\d.]+) GB", why)               # (the program refuses before it draws: its own advice is for the command line)
+    if m:
+        return f"This scene is too large for this Mac: one part of it alone needs {m[1]} GB of memory. {SMALLER}"
+    if code == -signal.SIGKILL:
+        return f"Reevee was stopped from outside. Perhaps the memory ran out. {SMALLER}"
+    if "memory" in why.lower():
+        return f"The memory ran out, so Reevee stopped. {SMALLER}"
+    if why.startswith("material graphs:"):                     # the material and the reason stand in the lines below
+        which = next((x.strip() for x in text[text.rfind("material graphs:"):].splitlines()[1:] if x.strip()), "")
+        if which and len(which) < 200:
+            return f"Reevee cannot draw one of this scene's materials. {which[0].upper() + which[1:]}"
+        return "Reevee cannot draw one of this scene's materials. 'Show Details' in the Reevee panel says more."
+    if why and len(why) < 200 and "/" not in why and "--" not in why:
         return f"Reevee stopped: {why}"
     if code == 0:
         return "Reevee ended without writing this frame. 'Show Details' in the Reevee panel says more."

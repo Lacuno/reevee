@@ -1,6 +1,6 @@
 //! `reevee film`: a film's shots, each in a process of its own (`reevee render --hold`), so many at once (--at-once) on the GPU. While they render, the next one already reads its
 //! scene, compiles its shaders and prepares what needs no GPU, then waits for its turn: that is most of a shot's start.
-//! Two at once. One shot alone leaves the GPU idle while its CPU part works and between its passes; a second one fills that. Measured: NOTES_RR33.md.
+//! Two at once. One shot alone leaves the GPU idle while its CPU part works and between its passes; a second one fills that.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The sky as a picture seen all round, and Blender's colour management as a table."""
+import contextlib
 import math
 import os
 
@@ -46,6 +47,28 @@ def moves(x):
     return bool(a and (a.action or a.drivers or a.nla_tracks))
 
 
+def all_round(sc, cd, cam, world, path, width):
+    """Cycles draws the world as an all-round picture, in a scene of its own."""
+    sc.collection.objects.link(cam)
+    sc.camera, sc.world = cam, world
+    sc.render.engine = "CYCLES"
+    cd.type = "PANO"
+    (cd if hasattr(cd, "panorama_type") else cd.cycles).panorama_type = "EQUIRECTANGULAR"
+    # Blender's panorama looks along the camera's -Z with +Y up; the picture's centre must be +X with +Z up
+    cam.matrix_world = Matrix(((0, 0, -1, 0), (-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
+    cy, r = sc.cycles, sc.render
+    cy.device, cy.samples, cy.use_adaptive_sampling, cy.use_denoising = "CPU", 16, False, False
+    cy.pixel_filter_type, cy.sample_clamp_direct, cy.sample_clamp_indirect = "BOX", 0.0, 0.0
+    r.resolution_x, r.resolution_y, r.resolution_percentage = width, width // 2, 100
+    r.film_transparent, r.use_motion_blur = False, False
+    r.image_settings.file_format, r.image_settings.color_mode, r.image_settings.color_depth = "OPEN_EXR", "RGB", "32"
+    r.filepath = path
+    bpy.ops.render.render(write_still=True, scene=sc.name)
+    a = read(r.filepath).astype(np.float64)
+    os.remove(r.filepath)
+    return a
+
+
 def sky(world, out, width, note, eevee):
     """Writes sky.exr -> (scene.json's world entries, a sun lamp cut out of the picture or None)."""
     if any(moves(x) for x in (world, world.node_tree) if x is not None):
@@ -69,27 +92,14 @@ def sky(world, out, width, note, eevee):
     sc = bpy.data.scenes.new("reevee_sky")
     cd = bpy.data.cameras.new("reevee_sky")
     cam = bpy.data.objects.new("reevee_sky", cd)
-    sc.collection.objects.link(cam)
-    sc.camera, sc.world = cam, world
-    sc.render.engine = "CYCLES"
-    cd.type = "PANO"
-    (cd if hasattr(cd, "panorama_type") else cd.cycles).panorama_type = "EQUIRECTANGULAR"
-    # Blender's panorama looks along the camera's -Z with +Y up; the picture's centre must be +X with +Z up
-    cam.matrix_world = Matrix(((0, 0, -1, 0), (-1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
-    cy, r = sc.cycles, sc.render
-    cy.device, cy.samples, cy.use_adaptive_sampling, cy.use_denoising = "CPU", 16, False, False
-    cy.pixel_filter_type, cy.sample_clamp_direct, cy.sample_clamp_indirect = "BOX", 0.0, 0.0
-    r.resolution_x, r.resolution_y, r.resolution_percentage = width, width // 2, 100
-    r.film_transparent, r.use_motion_blur = False, False
-    r.image_settings.file_format, r.image_settings.color_mode, r.image_settings.color_depth = "OPEN_EXR", "RGB", "32"
-    r.filepath = os.path.join(out, "_sky_raw.exr")
-    bpy.ops.render.render(write_still=True, scene=sc.name)
-    for n in discs:
-        n.sun_disc = True
-    a = read(r.filepath).astype(np.float64)
-    os.remove(r.filepath)
-    bpy.data.scenes.remove(sc)
-    bpy.data.objects.remove(cam)
+    try:
+        a = all_round(sc, cd, cam, world, os.path.join(out, "_sky_raw.exr"), width)
+    finally:
+        for n in discs:
+            n.sun_disc = True
+        bpy.data.scenes.remove(sc)
+        bpy.data.objects.remove(cam)
+        bpy.data.cameras.remove(cd)
     a = np.nan_to_num(a, posinf=1e6)
     lamp = cut_sun(a, world)
     write_exr(os.path.join(out, "sky.exr"), np.minimum(a, 60000))
@@ -123,6 +133,24 @@ def cut_sun(a, world):
                 shadow=bool(getattr(world, "use_sun_shadow", True)), visible=True)
 
 
+@contextlib.contextmanager
+def picture_format(s):
+    """The output set to PNG with 16 bits. Afterwards, also after an error, it is what the user chose, be it a video format."""
+    # (in the order in which they allow each other)
+    keep = {k: getattr(s, k) for k in ("media_type", "file_format", "color_mode", "color_depth", "exr_codec", "compression", "quality") if hasattr(s, k)}
+    try:
+        if "media_type" in keep:
+            s.media_type = "IMAGE"
+        s.file_format, s.color_mode, s.color_depth = "PNG", "RGB", "16"
+        yield
+    finally:
+        for k, v in keep.items():
+            try:
+                setattr(s, k, v)
+            except TypeError:                                  # (a value that this format does not use)
+                pass
+
+
 def color_table(sc, out, n=65):
     """The scene's view transform, look, exposure, gamma and curves, asked from Blender itself -> scene.json's color."""
     x = 2.0 ** (LO + (HI - LO) * np.arange(n) / (n - 1))
@@ -131,15 +159,14 @@ def color_table(sc, out, n=65):
     w = n * n
     im = bpy.data.images.new("reevee_table", w, n, alpha=False, float_buffer=True)
     im.pixels.foreach_set(px.ravel())
-    s = sc.render.image_settings
-    if hasattr(s, "media_type"):
-        s.media_type = "IMAGE"
-    s.file_format, s.color_mode, s.color_depth = "PNG", "RGB", "16"
     p = os.path.join(out, "_table.png")
-    im.save_render(p, scene=sc)
+    try:
+        with picture_format(sc.render.image_settings):
+            im.save_render(p, scene=sc)
+    finally:
+        bpy.data.images.remove(im)
     t = read(p, "uint16")[::-1].reshape(-1, 3) / 65535.0
     os.remove(p)
-    bpy.data.images.remove(im)
     v = sc.view_settings
     with open(os.path.join(out, "view.cube"), "w", encoding="utf-8") as fh:
         fh.write(f"# {v.view_transform}, look {v.look}, exposure {v.exposure:g}, gamma {v.gamma:g}\nLUT_3D_SIZE {n}\n")

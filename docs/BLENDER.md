@@ -16,7 +16,7 @@ You need neither Xcode nor Rust. The program is inside the add-on.
 ### Installing
 
 1. Download `reevee-…-macos-arm64.zip`. Do not unpack it.
-2. In Blender: Edit > Preferences > Get Extensions, the small arrow at the top right, Install from Disk, choose the zip.
+2. In Blender: Edit > Preferences > Add-ons, the small arrow at the top right, Install from Disk, choose the zip.
 3. In the Render properties, set Render Engine to Reevee.
 
 On another computer Blender refuses the zip with "This platform (…) isn't one of (macos-arm64)".
@@ -37,16 +37,17 @@ For an animation press Ctrl F12. Blender's own output settings, colour managemen
 images seen through glass, can lose pieces. Look at the result if your scene has them. It helps where one picture takes long: large pictures, glass, many lamps. Small, simple scenes gain
 nothing. The frames between differ a little from the normal way, mostly along edges. If you change the colours strongly afterwards, in the
 compositor or with another view transform, the normal way suits better, because those frames are made from pictures with 8 bits a colour. Frames
-in which a light or a material jumps are drawn in full. Stills always are, and so are animations with another number of samples or a frame step.
+in which a light or a material jumps are drawn in full. Stills always are, and so are animations of one or two frames or with another number of samples.
 It needs more memory.
 
 The panel "What Reevee Does Not Support in This Scene" lists what will look different, after a render or after a click on Check This
-Scene. If a render fails, Blender shows one sentence, and Show Details puts the program's messages into the Text Editor.
+Scene. If a render fails, Blender shows one sentence, and Show Details puts the program's messages into the Text Editor. If a scene needs about as much
+memory as the graphics chip can use, or more, Blender shows a warning and the panel keeps it. A scene that cannot fit stops with a sentence.
 
 ### What it does not do
 
-- no preview of Reevee's picture in the 3D view
-- no render passes (depth, normals and so on), no transparent background, no stereo
+- The 3D view shows EEVEE's picture. Reevee draws when you render.
+- There are no render passes (depth, normals and so on), no transparent background and no stereo.
 - Every F12 reads the whole scene again. An animation reads all its frames before the first picture appears.
 - An image you painted but did not save is rendered as it was last saved. The panel says so.
 - Physics caches kept on disk beside the .blend file may be missing (not tested). If something does not move, turn off Disk Cache and bake again.
@@ -59,7 +60,7 @@ File Paths > Temporary Files; if that is empty, macOS's own temporary folder). I
 
 - a full copy of your open file, only while the scene is read. A second Blender without a window reads it.
 - the scene for the program, with its images. How large it gets depends on your scene.
-- finished pictures waiting for Blender, at most five: about 28 MB each at 1920x1080 and 50 MB at 2560x1440.
+- finished pictures waiting for Blender, at most four: about 28 MB each at 1920x1080 and 50 MB at 2560x1440.
 
 The folder goes when the render ends, also after Cancel or an error. If Blender crashes it stays; Reevee removes it when Blender next
 starts with the add-on, if the crashed Blender is really gone. You may also delete such a folder by hand while Blender is not running.
@@ -106,7 +107,7 @@ object, light or material; the details are in `house_scene/error.txt`.
 | `--out DIR` | the scene folder to write |
 | `--frames 1-100` or `42` | which frames; without it the scene's own range |
 | `--camera NAME` | which camera; without it the scene's camera and its timeline markers |
-| `--samples 16` | samples per pixel written into the scene; `reevee --samples` replaces them |
+| `--samples 16` | samples per pixel written into the scene; `reevee render --samples` replaces them |
 | `--sky-width 2048` | width of the sky picture; more for a sharp HDRI |
 
 ## Images
@@ -134,7 +135,7 @@ picture is used. One material can read four attributes, UV maps and normal maps'
 ## What is not
 
 - Volumes and fog, hair, point clouds and Grease Pencil are left out. So is an object whose material is nothing but a volume.
-- An area light's Spread is ignored. Point and spot lamps are not visible themselves.
+- An area light's Spread is ignored. Mirrors and shiny surfaces show area lights, unless Glossy is off under Object > Visibility > Ray Visibility. Point and spot lamps are not visible themselves.
 - Subsurface scattering, clear coat, sheen and anisotropy are left out; the rest of the material stays.
 - Displacement in materials becomes a bump. The Displace modifier works.
 - Glass: solid glass bends light where it enters and where it leaves, by the material's IOR. A flat pane does not: what is

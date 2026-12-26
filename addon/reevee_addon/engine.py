@@ -69,6 +69,7 @@ class ReeveeRender(bpy.types.RenderEngine):
             if self.is_animation and key in shown:             # Blender starts every frame with a black picture: show the last one until this one is ready
                 self.put(*shown[key], layer)
             path = j.picture(frame, self.test_break, self.tell)
+            self.warn(j)
             self.show(path, scene, layer)
             try:
                 os.remove(path)
@@ -88,6 +89,12 @@ class ReeveeRender(bpy.types.RenderEngine):
         finally:
             if not self.is_animation:
                 close_all()
+
+    def warn(self, j):
+        if j.warning and not j.warned:                         # once for a render, not for every frame
+            j.warned = True
+            print(f"Reevee: {j.warning}", flush=True)
+            self.report({"WARNING"}, j.warning)
 
     def fail(self, text):
         self.report({"ERROR"}, text)                           # (error_set alone lets Blender save an empty picture and go on)

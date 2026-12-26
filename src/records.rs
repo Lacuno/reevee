@@ -77,6 +77,7 @@ pub(crate) fn make_glight(l: &crate::scene::LightDesc, ov: Option<&serde_json::V
         g.u[..3].copy_from_slice(&cx.to_array());
         g.v[..3].copy_from_slice(&cy.to_array());
         g.p[1] = area;
+        g.nl[3] = if l.glossy { -3.0 } else { -2.0 };
         k = 1.0 / (std::f32::consts::PI * area.max(1e-8));
     } else {
         // POINT and SPOT: size = the sphere's radius

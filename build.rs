@@ -1,4 +1,4 @@
-//! Puts the shader's parts (shaders/1_scene.metal ... 5_raster.metal, one text in this order) together as reevee.metal and compiles it to a metallib at build time with the Metal Toolchain (xcrun metal). Without the
+//! Puts the shader's parts (the numbered files of shaders/, one text in the order of their numbers) together as reevee.metal and compiles it to a metallib at build time with the Metal Toolchain (xcrun metal). Without the
 //! toolchain the build still succeeds: an empty metallib is embedded and the shaders compile at startup, and this
 //! script runs again on every build until the toolchain is there (so installing it later takes effect).
 use std::process::Command;

@@ -141,12 +141,39 @@ pub(crate) const HOT_N: usize = 1024;
 /// Room for so many cells in the table of their densities.
 pub(crate) const HOT_TABLE: usize = 1 << 20;
 pub(crate) const ROUNDS: [u32; 3] = [0, 1, 2];
-/// 1_scene.metal, `Later`: the bytes of a mirror image (LMir), a surface (LSurf), a use of an image (LUse), a ray (LRay) and a sample's list heads.
+/// shaders/21_lists_layers.metal, `Later`: the bytes of a mirror image (LMir), a surface (LSurf), a use of an image (LUse), a ray (LRay) and a sample's list heads.
 pub(crate) const LATER_BYTES: [usize; 5] = [40, 80, 24, 16, 8];
 /// Memory with room for so many of each.
 pub(crate) fn later_room(gpu: &Gpu, room: [u32; 5]) -> (Buf, Buf, [u32; 5]) {
     let bytes = room.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>() + room[0] as usize * 24; // (24: LSun)
     (gpu.buffer(512), gpu.private_buffer(bytes), room)
+}
+/// What the first pictures of a run needed of these lists. Before them nobody knows, so the first room is large (a test shot used 110 of its 606 bytes a pixel).
+#[derive(Default)]
+pub(crate) struct LaterSeen {
+    most: [u32; 5],
+    lamp_rays: u32,
+    pictures: u32,
+}
+impl LaterSeen {
+    /// Counts a finished picture; after the first and the second one a smaller room, where that saves a quarter or more (after the first too, for three times its need: a shot whose
+    /// light is mixed stores two anchors before its second picture, and a test shot needed the most memory just then). `lamp_rays`: these lie in the same memory, behind 32 bytes a pixel.
+    pub(crate) fn fit(&mut self, need: [u32; 5], lamp_rays: u32, room: [u32; 5], pixels: u32) -> Option<[u32; 5]> {
+        self.most = std::array::from_fn(|i| self.most[i].max(need[i]));
+        self.lamp_rays = self.lamp_rays.max(lamp_rays);
+        self.pictures += 1;
+        // (REEVEE_LATER_FIT: how many times the need; 0: never smaller. Under 1 the next picture has too little: a test of the drawing again)
+        let times = std::env::var("REEVEE_LATER_FIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
+        if self.pictures > 2 || times <= 0.0 {
+            return None;
+        }
+        let times = if self.pictures == 1 { 1.5 * times } else { times };
+        let bytes = |r: &[u32; 5]| r.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>();
+        let mut less: [u32; 5] = std::array::from_fn(|i| ((self.most[i] as f64 * times) as u32).max(pixels / 4).min(room[i])); // (a quarter: a test shot went from hardly any mirror images to 0.08 a pixel)
+        let lamps = pixels as usize * 32 + (self.lamp_rays as f64 * times) as usize * 16;
+        less[3] += (lamps.saturating_sub(bytes(&less)) as u32).div_ceil(LATER_BYTES[3] as u32);
+        (bytes(&less) < bytes(&room) / 4 * 3).then_some(less)
+    }
 }
 /// What the shaders may take as given for the whole run (shaders, `fl` and `lean`): the bits `mask` of a frame's flags have the value `val`.
 #[derive(Clone, Copy, Default)]
@@ -156,6 +183,8 @@ pub(crate) struct Fixed {
     pub(crate) val: u32,
     pub(crate) lean: Option<u32>,
     pub(crate) rects: bool,
+    /// some surface can be a rough mirror (`mirrors.rs`), or a test leaves it open
+    pub(crate) mirrors: bool,
 }
 impl Fixed {
     pub(crate) fn defines(&self) -> String {
@@ -166,6 +195,9 @@ impl Fixed {
         if self.rects {
             s += "#define ZN_RECTS 1\n";
         }
+        if !self.mirrors {
+            s += "#define ZN_NO_MORE 1\n";
+        }
         s
     }
     /// A frame whose flags are not what its kernels were compiled for would be drawn wrong without a word.
@@ -173,11 +205,15 @@ impl Fixed {
         if flags & self.mask != self.val { Err(format!("flags {flags:#x}, but the shaders were compiled for {:#x} in {:#x}", self.val, self.mask)) } else { Ok(()) }
     }
 }
+/// Only suns and rectangles for lamps.
+pub(crate) fn only_rects(j: &crate::scene::SceneJson) -> bool {
+    j.lights.iter().all(|l| l.kind.eq_ignore_ascii_case("SUN") || l.kind.eq_ignore_ascii_case("AREA") && !matches!(l.shape.as_deref().unwrap_or("").to_ascii_uppercase().as_str(), "DISK" | "ELLIPSE"))
+}
 /// The pictures' kernels' and the light's (test switches leave everything open).
-pub(crate) fn fixed_flags(j: &crate::scene::SceneJson, o: &Opts, has_sky: bool) -> [Fixed; 2] {
-    let rects = j.lights.iter().all(|l| l.kind.eq_ignore_ascii_case("SUN") || l.kind.eq_ignore_ascii_case("AREA") && !matches!(l.shape.as_deref().unwrap_or("").to_ascii_uppercase().as_str(), "DISK" | "ELLIPSE"));
+pub(crate) fn fixed_flags(j: &crate::scene::SceneJson, o: &Opts, has_sky: bool, mirrors: bool) -> [Fixed; 2] {
+    let rects = only_rects(j);
     if !o.debug.is_empty() || !o.ablate.is_empty() || o.show_cache || o.shade_all || o.no_cache || std::env::var("REEVEE_OPEN").is_ok() {
-        return [1, 2].map(|part| Fixed { part, ..Default::default() });
+        return [1, 2].map(|part| Fixed { part, mirrors: true, ..Default::default() });
     }
     const TESTS: u32 = F_SHOW_CACHE | F_DBG_PRIMARY | F_DBG_NOSHADOW | F_DBG_NOREFL | F_DBG_ID | F_DBG_TRAVERSAL | F_ACCUM | F_RESOLVE | F_CACHE_SUNRAY | F_NO_TIEBREAK | F_SUN16 | F_SUNREF | F_LAMPS_ALL | F_TIE_ALL;
     let sun = j.lights.iter().any(|l| l.kind.eq_ignore_ascii_case("SUN"));
@@ -186,7 +222,7 @@ pub(crate) fn fixed_flags(j: &crate::scene::SceneJson, o: &Opts, has_sky: bool) 
     let world = bit(sun, F_SUN) | bit(j.world.ambient.is_some(), F_AMBIENT) | bit(j.world.haze.is_some(), F_HAZE) | bit(has_sky, F_SKY) | bit(glossy, F_GLOSSY_SKY);
     let mask = TESTS | F_SUN | F_AMBIENT | F_HAZE | F_SKY | F_GLOSSY_SKY | F_ONCE | F_SH_ONEWALK;
     let lean = Some(if o.lean { 63 } else { 0 });
-    [Fixed { part: 1, mask, val: world | F_ONCE | F_SH_ONEWALK, lean, rects }, Fixed { part: 2, mask, val: world, lean: None, rects }]
+    [Fixed { part: 1, mask, val: world | F_ONCE | F_SH_ONEWALK, lean, rects, mirrors }, Fixed { part: 2, mask, val: world, lean: None, rects, mirrors: true }]
 }
 /// The four samples of the quick pass (their numbers), their points on a glossy lobe, and the 16 points of the sun's rim in order.
 #[repr(C)]
@@ -197,7 +233,7 @@ pub(crate) struct QuickP {
     pub(crate) rim: [[f32; 4]; 16],
 }
 pub(crate) const MAX_SLOTS: usize = 12;
-/// The pixel filter's window = FILTER_SCALE x Blender's filter_size (measured as edge widths against EEVEE's pictures:
+/// The pixel filter's window = FILTER_SCALE x Blender's filter_size (measured against EEVEE's finals:
 /// one frame 1.565 px, Reevee at 2.8 px 1.571; another 1.503 and 1.506; 3.0 px was 3 % soft)
 pub(crate) const FILTER_SCALE: f32 = 1.87;
 
@@ -209,7 +245,7 @@ pub(crate) const F_EXR: u32 = 16;
 pub(crate) const F_CACHE: u32 = 32;
 pub(crate) const F_SUN: u32 = 64;
 pub(crate) const F_SHOW_CACHE: u32 = 128;
-// (what each one does: 1_scene.metal)
+// (what each one does: shaders/11_flags_scene.metal)
 pub(crate) const F_DBG_PRIMARY: u32 = 256;
 pub(crate) const F_DBG_NOSHADOW: u32 = 512;
 pub(crate) const F_DBG_NOREFL: u32 = 1024;

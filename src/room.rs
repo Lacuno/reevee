@@ -77,7 +77,7 @@ pub fn listen() {
 /// Waits until picture `n` (from 0) is less than `ahead` pictures in front of what has been fetched.
 pub fn wait_for_turn(n: usize, ahead: usize, broken: &Broken) {
     let mut got = FETCHED.lock().unwrap();
-    while n >= *got + ahead && broken.get().is_none() {
+    while n.saturating_sub(*got) >= ahead && broken.get().is_none() {
         got = BELL.wait_timeout(got, Duration::from_millis(200)).unwrap().0;
     }
 }

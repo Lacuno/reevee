@@ -375,7 +375,8 @@ template <int EXT, bool NEAR> static float4 zn_image_box(thread const ZnCtx& c, 
   float3 m = abs(n) / (abs(n.x) + abs(n.y) + abs(n.z));
   // the share of each side: fitted to a black-box measurement of blends 0.2, 0.5 and 1 (mean error 0.001 to 0.006)
   float3 w = max(m - 0.5f * (1.0f - blend) * (1.0f - min3(m.x, m.y, m.z)), 0.0f);
-  w /= w.x + w.y + w.z;
+  float all = w.x + w.y + w.z;
+  w = all > 0.0f ? w / all : float3(1.0f, 0.0f, 0.0f);      // (blend 0 and two sides alike: the first, as Cycles)
   float sx = n.x < 0.0f ? -1.0f : 1.0f, sy = n.y > 0.0f ? -1.0f : 1.0f, sz = n.z > 0.0f ? -1.0f : 1.0f;
   float4 r = 0.0f;
   texture2d<float> t = c.tex[uint(tex)].t;

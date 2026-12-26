@@ -1,7 +1,7 @@
 //! Finished light caches on disk (--cache-dir). A file is named by a 128-bit hash of the very bytes the cache passes read
 //! on the GPU, the shader source, the GPU and the macOS version included, so a hit is the same cache; anything else, or a file
 //! whose content does not match its own hash, is a miss and the cache is built.
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"REEVCAC1";
@@ -76,12 +76,21 @@ impl Store {
             if h != head(key, &Meta { all, cache_hash: ch }, &sizes, content) {
                 return Ok(None);
             }
+            // (read twice. `out` are the GPU's buffers: a damaged file must not leave anything there)
             let mut hs = Hash::new();
+            for s in &sizes {
+                let mut part = vec![0u8; *s];
+                f.read_exact(&mut part)?;
+                hs.add("", &part);
+            }
+            if hs.done() != content || f.read(&mut [0u8; 1])? != 0 {
+                return Ok(None);
+            }
+            f.seek(std::io::SeekFrom::Start(h.len() as u64))?;
             for o in out.iter_mut() {
                 f.read_exact(o)?;
-                hs.add("", o);
             }
-            Ok((hs.done() == content && f.read(&mut [0u8; 1])? == 0).then_some(ch))
+            Ok(Some(ch))
         })();
         match r {
             Ok(Some(h)) => {
@@ -118,10 +127,11 @@ impl Store {
         }
         Ok(size)
     }
-    /// Deletes the least recently used caches until the folder's .zcache files are within `limit`.
+    /// Deletes the least recently used caches until the folder's .zcache files are within `limit`. (not a file that another process is writing now,
+    /// `part-PID.zcache`; one untouched for an hour was left by a run that was stopped.)
     fn prune(&self, limit: u64) {
         let ours = |p: &Path| p.extension().is_some_and(|x| x == "zcache") && { let mut b = [0u8; 8]; std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == MAGIC };
-        let mut v: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter(|d| ours(&d.path())).filter_map(|d| d.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len(), d.path())))).collect();
+        let mut v: Vec<(std::time::SystemTime, u64, PathBuf)> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().filter(|d| ours(&d.path())).filter(|d| !d.file_name().to_string_lossy().starts_with("part-") || d.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() > 3600)).filter_map(|d| d.metadata().ok().and_then(|m| Some((m.modified().ok()?, m.len(), d.path())))).collect();
         v.sort();
         let mut sum: u64 = v.iter().map(|x| x.1).sum();
         for (_, n, p) in v {

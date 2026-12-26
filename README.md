@@ -19,7 +19,7 @@ Watch the film about Reevee on [YouTube](https://www.youtube.com/@reevee-yt).
 
 ## Build it yourself
 
-You need a Mac with an Apple chip.
+You need a Mac with an Apple chip and macOS 15 or later.
 
 ```
 ./setup.sh
@@ -60,7 +60,7 @@ Any other program can write a scene as well. The format is described in [docs/SC
 ## What it does not do
 
 - The program itself does not open `.blend` files: the add-on or the exporter hands the scene over.
-- The add-on has no live preview in the 3D view yet.
+- The 3D view in Blender shows EEVEE's picture. Reevee draws when you render.
 - It runs only on Macs with Apple chips.
 - Moving objects have no motion blur. Only the camera does.
 - Solid glass bends light, flat panes do not: what is behind them shows straight through. No caustics, the bright spots of light behind a glass ball.
@@ -71,7 +71,7 @@ Any other program can write a scene as well. The format is described in [docs/SC
 
 ## Speed
 
-One real film: 87 shots, 11,242 frames at 2560x1440, 16 samples per pixel, on an M3 Max with a 40-core GPU and 48 GB of memory.
+Measured with version 0.1.0. One real film: 87 shots, 11,242 frames at 2560x1440, 16 samples per pixel, on an M3 Max with a 40-core GPU and 48 GB of memory.
 
 | | Whole film | Per frame | |
 |---|---|---|---|
@@ -96,9 +96,9 @@ Please read the numbers with their conditions:
 
 ## Known limits
 
-- **Big scenes need a lot of memory.** It grows with every placed triangle, copies included: about 3 GB, plus 0.2 GB for each million points of
-  light, sometimes more. A forest or other scattered detail can need more than 32 GB. Reevee does not warn or stop by itself yet, and the Mac can become very slow. Start such
-  scenes with a small part and watch the memory in Activity Monitor.
+- **Big scenes need a lot of memory.** Our two largest test scenes peak at 11 to 14 GB at 2560x1440 with `--tween 16`, a small room at 5 GB. A forest or
+  other scattered detail can need far more. Reevee estimates the need before it draws the first frame and prints it beside what the graphics chip can use. If it looks tight it
+  warns and goes on; it stops only when the scene cannot fit. For large scenes the estimate can be off by about a quarter, for small ones it can be much too high.
 - Trees with many leaves can come out wrong: in one of our scenes the crowns were white on top and had a flat band through them.
 - Reevee is made for animation. A single still picture is quicker in EEVEE, because the light is worked out first.
 - A material can read at most four attributes. With more, the render stops with an error.
@@ -110,10 +110,11 @@ Please read the numbers with their conditions:
   or not drawn from behind. Any other closed shell counts as a solid thing: no light is kept for its inside. The log names every mesh taken for a room.
 - While something moves, the light bounced around it is computed at every eighth frame or more often and mixed in between. Behind a fast object
   a soft shadow can be missing or a faint trace of colour can stay. `--cache-every 1` computes it for every frame, which takes longer.
-- Lamps that only dim, switch or change colour cost almost nothing while nothing else moves (up to 12 lamps). If objects move too, or more lamps
-  change, the light is computed again and again, a second or more each time.
+- Lamps that only dim, switch or change colour cost almost nothing while nothing else moves (up to 12 lamps). While objects move, the same holds
+  for lamps that all change by one common factor. Otherwise the light is computed again and again, a second or more each time.
+- With depth of field, rough mirrors can show faint copies of what they reflect.
 - Rooms lit by small glowing objects alone look mottled and come out darker than in Cycles. Lamps in their place give smooth light.
-- Light from the sky and light bounced by other things ignore bumps and normal maps, as in EEVEE. Strong bumps in the shade look flatter than in Cycles.
+- Light from the sky and light bounced by other things follow bumps and normal maps only roughly. Strong bumps in the shade look flatter than in Cycles.
 - Point and spot lamps are not visible themselves. EEVEE and Cycles draw them as bright balls.
 - A very bright edge thinner than a pixel behind glass can flicker as single bright dots.
 - The shadows of thin bars on patterned walls can look slightly rough.

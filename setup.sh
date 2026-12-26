@@ -24,8 +24,8 @@ if [[ $(sysctl -n hw.optional.arm64 2>/dev/null) == 1 ]]; then ok "Apple chip ($
 else miss "an Apple chip" "This Mac has an Intel processor. Reevee cannot run on it."; exit 1; fi
 
 V=$(sw_vers -productVersion)
-if (( ${V%%.*} >= 14 )); then ok "macOS $V"
-else miss "macOS 14 or newer (this is $V)" "Update in System Settings > General > Software Update."; fi
+if (( ${V%%.*} >= 15 )); then ok "macOS $V"
+else miss "macOS 15 or newer (this is $V)" "Update in System Settings > General > Software Update."; fi
 
 XCODE=0
 if X=$(xcodebuild -version 2>/dev/null); then ok "${X%%$'\n'*}"; XCODE=1

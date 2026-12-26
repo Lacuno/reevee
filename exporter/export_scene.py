@@ -7,6 +7,7 @@
 The scene is read through a render engine of our own that draws nothing. That way Blender hands over exactly what it
 would render: render visibility, render subdivision levels, instances, and every frame in order.
 """
+import contextlib
 import json
 import math
 import os
@@ -247,7 +248,7 @@ class Export:
         if ld.type == "SUN":
             d["angle"] = r6(ld.angle)
         elif ld.type == "AREA":
-            d.update(shape=ld.shape, size=[r6(ld.size), r6(ld.size_y)])
+            d.update(shape=ld.shape, size=[r6(ld.size), r6(ld.size_y)], glossy=bool(ob.visible_glossy))
             if getattr(ld, "spread", math.pi) < math.pi - 1e-3:
                 self.rep.note(who, "the area light's Spread is ignored: it shines to all sides of its front")
         else:
@@ -459,7 +460,7 @@ def why(at):
         return "The disk is full."
     if isinstance(e, OSError):
         return f"A file could not be read or written: {e.filename or at} ({e.strerror or e})."
-    return f"Reevee's exporter cannot handle {at}. Please report it, with the file error.txt."
+    return f"Reevee's exporter cannot handle {at}. Please report it."
 
 
 def failed(out, sentence, trace):
@@ -486,6 +487,31 @@ class Reader(bpy.types.RenderEngine):
             j.why = why(j.at)
 
 
+@contextlib.contextmanager
+def reading_render(sc, camera):
+    """The scene set up for one tiny render that only reads it. Afterwards, also after an error, every setting is as it was."""
+    r = sc.render
+    keep = {k: getattr(r, k) for k in ("engine", "use_compositing", "use_sequencer", "resolution_percentage", "use_border")}
+    active, layers = sc.camera, {l.name: l.use for l in sc.view_layers}
+    at = sc.frame_float
+    try:
+        # Blender refuses pictures without a pixel, and films under 16 pixels: whole picture, a picture format, 16 pixels or more
+        r.engine, r.use_compositing, r.use_sequencer, r.use_border = Reader.bl_idname, False, False, False
+        r.resolution_percentage = min(100, max(1, math.ceil(1600 / min(r.resolution_x, r.resolution_y))))
+        sc.camera = camera                                     # Blender starts no render without one, even though the export asks for its own
+        for l in sc.view_layers:
+            l.use = l == bpy.context.view_layer
+        with rv_world.picture_format(r.image_settings):
+            yield
+    finally:
+        for k, v in keep.items():
+            setattr(r, k, v)
+        sc.camera = active
+        for l in sc.view_layers:
+            l.use = layers[l.name]
+        sc.frame_float = at                                    # (cheap: Blender computes that frame only when somebody asks)
+
+
 def main():
     o = arguments()
     j = JOB[0] = Export(o)
@@ -500,31 +526,28 @@ def main():
     j.moving = j.animated_materials()
     j.tell("Not taken over:")
     bpy.utils.register_class(Reader)
-    keep = {k: getattr(r, k) for k in ("engine", "use_compositing", "use_sequencer", "resolution_percentage")}
-    active = sc.camera                                         # Blender starts no render without one, even though the export asks for its own
-    sc.camera = bpy.data.objects[o["--camera"]] if o["--camera"] else active or next(m.camera for m in sc.timeline_markers if m.camera)
-    r.engine, r.use_compositing, r.use_sequencer, r.resolution_percentage = Reader.bl_idname, False, False, 1
-    layers = {l.name: l.use for l in sc.view_layers}
-    for l in sc.view_layers:
-        l.use = l == bpy.context.view_layer
-    bpy.ops.render.render()
-    for k, v in keep.items():
-        setattr(r, k, v)
-    sc.camera = active
-    for l in sc.view_layers:
-        l.use = layers[l.name]
-    j.geo.close()
+    camera = bpy.data.objects[o["--camera"]] if o["--camera"] else sc.camera or next(m.camera for m in sc.timeline_markers if m.camera)
+    try:
+        with reading_render(sc, camera):
+            bpy.ops.render.render()
+    finally:
+        bpy.utils.unregister_class(Reader)
+        j.geo.close()
     if j.error or not j.done:
         raise SystemExit(failed(j.out, j.why, j.error) if j.error else "Blender did not start the export.")
     if not j.objects:
         j.rep.note("scene", "there is no visible object")
     j.at = "the sky"
     print(f"{len(j.frames)} frames read, {time.time() - j.t0:.0f} s. Now the sky and the colours.", flush=True)
-    sc.frame_set(j.frames[0])                                  # (Blender stands at the last frame now; the sky is the first one's)
-    note = lambda t: j.rep.note(f"world {sc.world.name}", t)                                                  # noqa: E731
-    world, sun = rv_world.sky(sc.world, j.out, int(o["--sky-width"]), note, "EEVEE" in r.engine) if sc.world else ({}, None)
-    j.at = "the colour management"
-    color = rv_world.color_table(sc, j.out)
+    at = sc.frame_float
+    sc.frame_set(j.frames[0])                                  # (the sky is the first frame's)
+    try:
+        note = lambda t: j.rep.note(f"world {sc.world.name}", t)                                              # noqa: E731
+        world, sun = rv_world.sky(sc.world, j.out, int(o["--sky-width"]), note, "EEVEE" in r.engine) if sc.world else ({}, None)
+        j.at = "the colour management"
+        color = rv_world.color_table(sc, j.out)
+    finally:
+        sc.frame_float = at
     j.at = "the scene's files"
     no, nl = j.write(world, sun, color, res)
     j.tell("Also:")

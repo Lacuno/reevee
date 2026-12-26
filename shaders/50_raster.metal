@@ -1,3 +1,6 @@
+// What each pixel shows: the chip's rasterizer draws the scene once for each of the 16 samples and stores object and triangle, much cheaper than a camera ray (`vis_vs`, `vis_fs`). `vis_geom` turns such
+// an entry back into a hit. First step of every picture. Above it `ref_probe`, a slow exact reference for the light cache, for tests only.
+
 // ------------------------------------------------------------------------------------------- reference probe
 // Brute-force reference for the cache (tests only): at the first hit of each listed pixel's centre ray, the
 // irradiance from 4096 cosine-weighted paths of up to `nrays` diffuse bounces (sun and lights by next-event
@@ -169,4 +172,3 @@ Hit vis_hit(thread const Scn& S, uint2 id, float3 o, float3 d) {
     if (id.x != 0xffffffffu && h.t != INFINITY) h.cov = coverage(S, h, d, false);
     return h;
 }
-

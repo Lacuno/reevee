@@ -1,4 +1,14 @@
 //! The frame loop: GPU scene, world-space irradiance cache, per-frame instances and samples, output.
+mod opts;
+mod tween_plan;
+pub(crate) use opts::*;
+mod shot;
+mod start;
+mod write;
+use shot::*;
+use start::*;
+use write::*;
+use tween_plan::*;
 use crate::points::*;
 use crate::records::*;
 use crate::samples::*;
@@ -8,448 +18,22 @@ use crate::geometry::*;
 use crate::gpu::{self, Accel, Buf, Gpu, InstDesc, Tex};
 use crate::scene::{ObjState, Scene, M4};
 use glam::Vec3;
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLSize};
+use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLPurgeableState, MTLResource, MTLSize};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-pub struct Opts {
-    pub scene: PathBuf,
-    pub frames: Option<Vec<i32>>,
-    pub out: PathBuf,
-    pub samples: Option<u32>,
-    pub res: Option<(u32, u32)>,
-    pub exr: bool,
-    pub cache_rays: u32,
-    pub texel: f32,
-    pub show_cache: bool,
-    pub no_cache: bool,
-    pub spec_trace: f32,
-    pub cache_budget: usize,
-    pub debug: String,
-    pub pick: Option<String>,
-    pub subject_max: f32,
-    pub bounces: u32,
-    pub cache_rays2: u32,
-    pub ref_probe: Option<String>,
-    pub raster: bool,
-    pub timing: bool,
-    /// Where the time goes, to this file
-    pub profile: Option<PathBuf>,
-    /// Leave one kind of light out of the shading (not of the light cache): a test of its share of the time
-    pub ablate: String,
-    pub ref_bounces: u32,
-    pub filter_width: Option<f32>,
-    pub cache_every: usize,
-    pub cache_dir: Option<PathBuf>,
-    pub cache_dir_gb: f64,
-    pub cache_attach: f32,
-    pub shade_all: bool,
-    /// Light per surface, not per sample
-    pub lean: bool,
-    /// --lean: levels by which a surface's samples may differ, times its share of the pixel: more samples, all samples
-    pub lean_tol: [u32; 4],
-    pub raw: bool,
-    pub no_jpeg: bool,
-    /// Only every n-th frame is drawn, the pixels of the others come from those two where they agree (0: off)
-    pub tween: usize,
-    /// `reevee film`: prepare everything that needs no GPU, then wait for a line on stdin
-    pub hold: bool,
-    /// --ahead: so many finished pictures may wait to be fetched
-    pub ahead: usize,
-    pub shade_tol: f32,
-    pub cache_full: bool,
-    pub hide: Vec<String>,
-    pub light_threshold: bool,
-    /// test: shade with the constant records, without the graphs
-    pub no_graphs: bool,
-}
-
-#[derive(Default)]
-pub struct Stats {
-    pub load_ms: f64,
-    pub upload_ms: f64,
-    pub blas_ms: f64,
-    pub cache_ms: Vec<f64>,
-    pub cache_points: usize,
-    pub cache_hash: u64,
-    pub frame_gpu_ms: Vec<f64>,
-    pub frame_wall_ms: Vec<f64>,
-}
-
-/// Up to how many lamps besides the sun a scene gets smoother shadows.
-const SOFT_LAMPS: usize = 4;
-
 pub fn run(o: &Opts) -> Result<Stats, String> {
-    let t0 = Instant::now();
-    crate::prof::phase("read the scene files");
-    let mut sc = Scene::load(&o.scene)?;
-    for name in &o.hide {
-        let hit: Vec<usize> = sc.json.objects.iter().enumerate().filter(|(_, ob)| ob.name == *name).map(|(i, _)| i).collect();
-        if hit.is_empty() {
-            return Err(format!("--hide: no object {name}"));
-        }
-        for oi in hit {
-            sc.mesh_of[oi] = None;
-            sc.json.objects[oi].visible = false;
-            for tr in &mut sc.tracks {
-                tr.objects.retain(|x| x.object != oi);
-            }
-        }
-    }
-    // big triangles (a ground plane) are split uniformly, so the cache can reach ~4 cm texels near the subject
-    // (r <= 128 per triangle); a uniform split per mesh shares the midpoints, so it makes no T-junctions
-    crate::prof::phase("split big triangles");
-    let mut scale_of = vec![0f32; sc.meshes.len()];
-    let mut cam_vis = vec![false; sc.meshes.len()];
-    for (oi, ob) in sc.json.objects.iter().enumerate() {
-        if let Some(mi) = sc.mesh_of[oi] {
-            cam_vis[mi] |= ob.visible_camera;
-            let m3 = mat3_of(&ob.matrix);
-            scale_of[mi] = scale_of[mi].max(m3.x_axis.length().max(m3.y_axis.length()).max(m3.z_axis.length()));
-        }
-    }
-    // test switches for the split (BVH quality against triangle count): edge (m), largest mesh, budget per mesh
+    let Start { t0, sc, w, h, ns, graphs, acols, fixed, bend, gpu, nv, ni, mut tmat, mut gm, ntris, default_mat, base_mats, mats, texs, dummy: _dummy, tex_ids, sky_hash, sky_tex, skyl_tex, lut_tex, lut_n, shaper, b_pos, b_nrm, b_uv, b_idx, b_mat, b_tex, b_dfg, n_attr, attr_tab, b_adat, b_atab, base_params, b_par, b_par_cache, load_ms, upload_ms, blas_plan, sun_i, sun_irr, sun_dir, sun_tan, mut flags, mat_keys, dims, shines, own_light, nslots, group, light_ids, ambient, haze, haze_dist } = start(o)?;
+    let j = &sc.json;
     let debug = |word: &str| o.debug.split(',').any(|d| d == word);
     let env_f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
-    let (split_edge, split_tris, split_budget) = (env_f("REEVEE_SPLIT_EDGE", 4.0), env_f("REEVEE_SPLIT_TRIS", 4096.0) as usize, env_f("REEVEE_SPLIT_BUDGET", 200_000.0) as usize);
-    for (mi, m) in sc.meshes.iter_mut().enumerate() {
-        let ntri = m.idx.len() / 3;
-        let maxe = (0..ntri).map(|t| {
-            let (a, b, c) = (Vec3::from(m.pos[m.idx[t * 3] as usize]), Vec3::from(m.pos[m.idx[t * 3 + 1] as usize]), Vec3::from(m.pos[m.idx[t * 3 + 2] as usize]));
-            (b - a).length().max((c - b).length()).max((a - c).length())
-        }).fold(0f32, f32::max) * scale_of[mi];
-        let mut levels = 0;
-        let (sp_e, sp_n, sp_b) = (split_edge, split_tris, split_budget);
-        while cam_vis[mi] && ntri <= sp_n && maxe / (1u32 << levels) as f32 > sp_e && levels < 7 && ntri * 4usize.pow(levels + 1) <= sp_b {
-            levels += 1;
-        }
-        if levels > 0 {
-            let before = ntri;
-            for _ in 0..levels {
-                subdivide(m);
-            }
-            eprintln!("mesh '{}': {} big triangles (max edge {:.1} m) split {}x -> {}", m.name, before, maxe, levels, m.idx.len() / 3);
-        }
-    }
-    let load_ms = t0.elapsed().as_secs_f64() * 1e3;
-    for w in sc.warnings.iter().take(20) {
-        eprintln!("warn: {w}");
-    }
-    if sc.warnings.len() > 20 {
-        eprintln!("warn: ... {} more", sc.warnings.len() - 20);
-    }
-    // the images are freed once they are textures (230 MB in one scene)
-    let (sky_img, lut_img) = (sc.sky.take(), sc.lut.take());
-    let (has_sky, has_lut) = (sky_img.is_some(), lut_img.is_some());
-    let j = &sc.json;
-    let (w, h) = o.res.unwrap_or((j.res[0].max(1), j.res[1].max(1)));
-    let ns = o.samples.unwrap_or(if j.samples > 0 { j.samples } else { 16 }).clamp(1, 256) as usize;
-    // ---- The material graphs, compiled to Metal together with the renderer. Whatever this build does not know is an
-    // error here, before anything is rendered.
-    crate::prof::phase("material graphs to shader code");
-    let graphs = compile_graphs(&sc, o.no_graphs)?;
-    let mut acols: Vec<String> = Vec::new();
-    for m in graphs.iter().flat_map(|g| &g.materials) {
-        for a in &m.attributes {
-            if !acols.contains(a) {
-                acols.push(a.clone());
-            }
-        }
-        for n in &m.notes {
-            eprintln!("note: material '{}': {n}", m.name);
-        }
-    }
-    // every attribute a material reads is on every mesh that shows it, in any frame (Blender would read 0 without a word; here it
-    // means that something was renamed or lost on the way)
-    if let Some(g) = &graphs {
-        let has = |mi: usize, mats: &[Option<usize>], on: &str| -> Result<(), String> {
-            let Some(m) = sc.meshes.get(mi) else { return Ok(()) };
-            for mt in mats.iter().flatten().filter_map(|&x| g.materials.get(x)) {
-                for a in &mt.attributes {
-                    let there = m.attrs.iter().any(|x| x.name == *a) || a.strip_prefix("uv:").is_some_and(|u| m.uv0_name.as_deref() == Some(u));
-                    if !there {
-                        return Err(format!("mesh '{}' (object '{on}') has no {} that material '{}' reads", m.name, a.strip_prefix("uv:").map_or(format!("attribute '{a}'"), |u| format!("UV map '{u}'")), mt.name));
-                    }
-                }
-            }
-            Ok(())
-        };
-        for (oi, ob) in j.objects.iter().enumerate() {
-            if let Some(mi) = sc.mesh_of[oi] {
-                has(mi, &sc.mats_of[oi], &ob.name)?;
-            }
-        }
-        for ov in sc.tracks.iter().flat_map(|t| &t.objects) {
-            if let (Some(mi), true) = (ov.mesh.or(sc.mesh_of.get(ov.object).copied().flatten()), ov.object < j.objects.len()) {
-                has(mi, ov.materials.as_ref().unwrap_or(&sc.mats_of[ov.object]), &j.objects[ov.object].name)?;
-            }
-        }
-    }
     let gm_of = |i: usize| graphs.as_ref().map(|g| (&g.materials[i], &acols[..]));
-    if let Some(g) = &graphs {
-        eprintln!("graphs: {} materials -> {} functions, {} parameters, attributes {:?}", g.materials.len(), g.funcs, g.params.len(), acols);
-    }
-    crate::prof::phase("shader compile: library");
-    let fixed = fixed_flags(j, o, has_sky);
-    // 64 points of a lamp where it is seen in part (shaders, `soft_rays`), in scenes of few lamps: there one lamp's 16 steps show, and the rays are few.
-    // A scene with more lamps keeps its 16 points, its pictures and its time. (REEVEE_SOFT=0 or 1: for tests)
-    let few = j.lights.iter().filter(|l| !l.kind.eq_ignore_ascii_case("SUN")).count();
-    let soft = std::env::var("REEVEE_SOFT").map_or((1..=SOFT_LAMPS).contains(&few), |v| v == "1");
-    let soft = if soft { few.clamp(1, SOFT_LAMPS) } else { 0 };
-    let bend = if debug("no-bend") { None } else {
-        crate::bend::find(&sc, &(0..j.materials.len()).map(|mi| graphs.as_ref().and_then(|g| g.materials.get(mi)).map_or(j.materials[mi].transmission > 0.0, |m| m.clear)).collect::<Vec<_>>())
-    };
-    crate::gpu::OWN.store(sc.tracks.iter().any(|t| !t.lights.is_empty()) && sc.tracks.iter().all(|t| t.materials.is_empty() && t.objects == sc.tracks[0].objects), std::sync::atomic::Ordering::SeqCst);
-    let gpu = Gpu::new(include_str!(concat!(env!("OUT_DIR"), "/reevee.metal")), graphs.as_ref().map(|g| format!("{}{}\n{}", g.defines, crate::graph::NODES_METAL, g.source)), fixed.map(|f| f.defines()), bend.is_some(), soft)?;
-    let t1 = Instant::now();
-    let mem = |what: &str| {
-        if std::env::var("REEVEE_MEM").is_ok() {
-            eprintln!("mem {what}: Metal {:.0} MB, process footprint {:.0} MB", gpu.device.currentAllocatedSize() as f64 / 1048576.0, gpu::footprint_mb());
-        }
-    };
-    mem("start");
-
-    crate::prof::phase("geometry and textures to the GPU");
-    // ---- geometry, concatenated
-    let mut pos: Vec<[f32; 3]> = Vec::new();
-    let mut nrm: Vec<[f32; 3]> = Vec::new();
-    let mut uv: Vec<[f32; 2]> = Vec::new();
-    let mut idx: Vec<u32> = Vec::new();
-    let mut tmat: Vec<u16> = Vec::new();
-    mem("scene loaded");
-    let mut gm: Vec<GMesh> = Vec::new();
-    let mut blas_plan = Vec::new();
-    for m in &sc.meshes {
-        let g = GMesh { vtx_off: pos.len() as u32, idx_off: idx.len() as u32, tri_off: tmat.len() as u32, tri_count: (m.idx.len() / 3) as u32, vtx_count: m.pos.len() as u32, ..Default::default() };
-        blas_plan.push((g.vtx_off as usize, g.idx_off as usize, g.tri_count as usize));
-        pos.extend_from_slice(&m.pos);
-        nrm.extend_from_slice(&m.nrm);
-        uv.extend_from_slice(&m.uv);
-        idx.extend_from_slice(&m.idx);
-        tmat.extend_from_slice(&m.tmat);
-        gm.push(g);
-    }
-    if tmat.len() % 2 == 1 {
-        tmat.push(0);
-    }
-    let ntris: usize = gm.iter().map(|g| g.tri_count as usize).sum();
-
-    // ---- materials (+ one default grey at the end)
-    let mut mats: Vec<GMat> = Vec::new();
-    let mut mat_transparent: Vec<bool> = Vec::new();
-    for (i, m) in j.materials.iter().enumerate() {
-        let (g, t) = make_gmat(&sc, m, gm_of(i));
-        mats.push(g);
-        mat_transparent.push(t);
-    }
-    let default_mat = mats.len() as u32;
-    mats.push(GMat { base_color: [0.8, 0.8, 0.8, 1.0], roughness: 0.5, ior: 1.5, specular: 0.5, sh_alpha: 1.0, bsdf: 1.0, slot_rho: -1, slot_em: -1, alpha: 1.0, tex_base: -1, tex_metal: -1, tex_rough: -1, tex_normal: -1, tex_alpha: -1, tex_emission: -1, ..Default::default() });
-    mat_transparent.push(false);
-    let base_mats = (mats.clone(), mat_transparent.clone());
-
-    // ---- textures
-    let mut texs: Vec<Tex> = Vec::new();
-    for t in &mut sc.textures {
-        // (the picture is on the GPU then, so its copy here goes)
-        let (b, f, h) = (t.rgba8.take(), t.rgbaf.take(), t.rgbah.take());
-        texs.push(match &h { Some(h) => gpu.texture2d_half(t.w, t.h, h), None => gpu.texture2d(t.w, t.h, b.as_deref(), f.as_deref(), t.srgb, true) });
-        if o.cache_dir.is_some() {
-            let mut k = Hash::new();
-            k.add("texture", b.as_deref().or(f.as_deref().map(bytemuck::cast_slice)).or(h.as_deref().map(bytemuck::cast_slice)).unwrap_or(&[]));
-            t.key = k.done();
-        }
-    }
-    let dummy = gpu.texture2d(1, 1, Some(&[255, 255, 255, 255]), None, false, false);
-    let mut tex_ids: Vec<u64> = texs.iter().map(Gpu::resource_id).collect();
-    if tex_ids.is_empty() {
-        tex_ids.push(Gpu::resource_id(&dummy));
-    }
-    let mut sky_hash = Hash::new(); // (the sky as the cache reads it)
-    let (sky_tex, skyl_tex) = match sky_img {
-        Some(e) => {
-            // the light version: box-filtered to 256 x 128 (keeps the energy, cuts the variance of the cache rays)
-            let (lw, lh) = (256usize.min(e.w as usize), 128usize.min(e.h as usize));
-            let mut l = vec![0f32; lw * lh * 4];
-            let (sx, sy) = (e.w as usize / lw, e.h as usize / lh);
-            for y in 0..lh {
-                for x in 0..lw {
-                    let mut acc = [0f32; 4];
-                    for yy in 0..sy {
-                        for xx in 0..sx {
-                            let i = ((y * sy + yy) * e.w as usize + x * sx + xx) * 4;
-                            for c in 0..4 {
-                                acc[c] += e.rgba[i + c];
-                            }
-                        }
-                    }
-                    for c in 0..4 {
-                        l[(y * lw + x) * 4 + c] = acc[c] / (sx * sy) as f32;
-                    }
-                }
-            }
-            sky_hash.add(&format!("sky {lw} {lh}"), bytemuck::cast_slice(&l));
-            (gpu.texture2d(e.w, e.h, None, Some(&e.rgba), false, false), gpu.texture2d(lw as u32, lh as u32, None, Some(&l), false, false))
-        }
-        None => (dummy.clone(), dummy.clone()),
-    };
-    let (lut_tex, lut_n, shaper) = match lut_img {
-        Some(l) => (gpu.texture3d(l.n, &l.rgba), l.n as f32, l.shaper),
-        None => (gpu.texture3d(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]), 2.0, [2.0, 0.0, 1.0, 1.0]),
-    };
-
-    let b_pos = gpu.buffer_from(&pos);
-    let b_nrm = gpu.buffer_from(&nrm);
-    let b_uv = gpu.buffer_from(&uv);
-    let b_idx = gpu.buffer_from(&idx);
-    let b_mat = gpu.buffer_from(&mats);
-    let mats = mats;
-    let b_tex = gpu.buffer_from(&tex_ids);
-    let b_dfg = gpu.buffer_from(&dfg_table());
-    // the mesh attributes: all values in one buffer, and a table (mesh x attribute) of where they lie; a mesh switched per
-    // frame brings its own row, so its values change with it
-    let (attr_dat, attr_tab) = {
-        let (mut dat, mut tab): (Vec<f32>, Vec<[u32; 2]>) = (vec![], vec![]);
-        for m in &sc.meshes {
-            for name in &acols {
-                tab.push(match (m.attrs.iter().find(|a| a.name == *name), name.strip_prefix("uv:")) {
-                    (Some(a), _) => {
-                        dat.extend_from_slice(&a.data);
-                        [(dat.len() - a.data.len()) as u32, a.comps as u32]
-                    }
-                    (None, Some(u)) if m.uv0_name.as_deref() == Some(u) => [0, 9],
-                    _ => [0, 0],
-                });
-            }
-        }
-        (dat, tab)
-    };
-    let (b_adat, b_atab) = (gpu.buffer_from(&attr_dat), gpu.buffer_from(&attr_tab));
-    let base_params: Vec<[f32; 4]> = graphs.as_ref().map(|g| g.params.clone()).unwrap_or(vec![[0.0; 4]]);
-    let (b_par, b_par_cache) = (gpu.buffer_from(&base_params), gpu.buffer_from(&base_params));
-    let upload_ms = t1.elapsed().as_secs_f64() * 1e3;
-    mem("buffers and textures");
-    let (blas, blas_ms) = gpu.build_blas(&b_pos, &b_idx, &blas_plan);
-
-    mem("BLAS per mesh");
-    crate::prof::phase("lights and stage tables");
-    // ---- world
-    let sun_i = j.world.sun.filter(|&i| i < j.lights.len() && j.lights[i].kind.eq_ignore_ascii_case("SUN")).or(j.lights.iter().position(|l| l.kind.eq_ignore_ascii_case("SUN")));
-    let mut flags = 0u32;
-    let (mut sun_irr, mut sun_dir, mut sun_tan) = ([0f32; 4], [0f32, 0.0, 1.0, 0.0], 0f32);
-    if let Some(si) = sun_i {
-        let l = &j.lights[si];
-        let d = Vec3::new(l.matrix[2], l.matrix[6], l.matrix[10]).normalize();
-        sun_dir = [d.x, d.y, d.z, 0.0];
-        sun_irr = [l.color[0] * l.energy, l.color[1] * l.energy, l.color[2] * l.energy, 1.0];
-        sun_tan = (l.angle * 0.5).tan();
-        flags |= F_SUN;
-    }
-    // ---- lights other than the sun: direct light per pixel (with a shadow ray when they cast shadows) and their
-    // bounce in the cache. Units measured in Blender 5.2.2 (a white plane under one light at a time;
-    // Cycles and EEVEE agree within 0.4 %): area radiance L = P / (pi A), A the shape's area (a disk: pi/4 x size^2);
-    // point and spot intensity I = P / (4 pi) (a spot as bright as a point light of the same power, inside its cone);
-    // sun irradiance = strength.
-    let mut mat_keys: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> = Default::default();
-    let mut light_keys: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> = Default::default();
-    for tr in &sc.tracks {
-        for (mi, v) in &tr.materials {
-            if let Some(o) = v.as_object() {
-                mat_keys.entry(*mi).or_default().extend(o.keys().cloned());
-            }
-        }
-        for (li, v) in &tr.lights {
-            if let Some(o) = v.as_object() {
-                light_keys.entry(*li).or_default().extend(o.keys().cloned());
-            }
-        }
-    }
-    // Whose strength or colour changes, and nothing else: a lamp, or a material that only shines more or less. Light is in proportion to them, so the frames between two
-    // strengths are a mix of the two, to the digit (`plan`).
-    let dims: Vec<usize> = light_keys.iter().filter(|(li, keys)| Some(**li) != sun_i && **li < j.lights.len() && keys.iter().all(|k| ["energy", "color", "visible"].contains(&k.as_str()))).map(|(li, _)| *li).collect();
-    // (a material without a record: its graph tells what it looks like)
     let no_record = |mi: usize| gm_of(mi).is_some() && sc.raw_materials.get(mi).is_some_and(|r| r.get("emission").is_none() && r.get("base_color").is_none());
-    let shines: Vec<usize> = mat_keys.iter().filter(|(mi, keys)| **mi < j.materials.len() && no_record(**mi) && keys.iter().all(|k| k == "graph_set") && graphs.as_ref().is_some_and(|g| g.only_shines(**mi))).map(|(mi, _)| *mi).collect();
-    for (li, keys) in &light_keys {
-        if Some(*li) != sun_i && *li < j.lights.len() && !dims.contains(li) {
-            eprintln!("note: light '{}' changes per frame ({}): each change is a new stage (full cache build)", j.lights[*li].name, keys.iter().cloned().collect::<Vec<_>>().join(","));
-        }
-    }
-    // Where nothing else in the whole shot changes the light, each such lamp has a buffer with its light at strength 1, all its bounces, and each frame adds them up:
-    // the rays are the same for all of them, so many lamps cost little more than one stage. Else its light belongs to the stages (`strengths`).
-    // (With one bounce only, and nothing of the small bright surfaces, a room whose lamp is switched would come out dark and in patches)
-    let still_shot = mat_keys.is_empty() && light_keys.keys().all(|li| dims.contains(li) || *li >= j.lights.len()) && sc.tracks.iter().all(|t| t.objects == sc.tracks[0].objects);
-    let own_light: Vec<usize> = if still_shot && dims.len() <= MAX_SLOTS && !debug("no-slots") { dims.clone() } else { vec![] };
-    let nslots = own_light.len();
-    // the lights that can ever emit (a light at energy 0 that never changes is left out)
-    let light_ids: Vec<usize> = (0..j.lights.len())
-        .filter(|&i| Some(i) != sun_i && !j.lights[i].kind.eq_ignore_ascii_case("SUN"))
-        .filter(|&i| (j.lights[i].energy > 0.0 && j.lights[i].visible) || light_keys.contains_key(&i))
-        .collect();
-    for (i, l) in j.lights.iter().enumerate() {
-        if Some(i) != sun_i && l.kind.eq_ignore_ascii_case("SUN") {
-            eprintln!("warn: a second sun '{}' is not rendered", l.name);
-        }
-    }
-    eprintln!("lights: {} rendered ({} with shadows)", light_ids.len(), light_ids.iter().filter(|&&i| j.lights[i].shadow).count());
-    let mut ambient = [0f32; 4];
-    if let Some(a) = j.world.ambient {
-        let s = j.world.ambient_strength.unwrap_or(1.0);
-        ambient = [a[0] * s, a[1] * s, a[2] * s, 0.0];
-        flags |= F_AMBIENT;
-    }
-    let mut haze = [0f32; 4];
-    let mut haze_dist = 1.0;
-    if let Some(hz) = &j.world.haze {
-        haze = [hz.color[0] * hz.strength, hz.color[1] * hz.strength, hz.color[2] * hz.strength, hz.max];
-        haze_dist = hz.dist.max(1e-3);
-        flags |= F_HAZE;
-    }
-    if has_sky {
-        flags |= F_SKY;
-        if j.world.ambient.is_none() || j.world.sky_rays.as_deref().map_or(false, |r| r.contains("glossy")) {
-            flags |= F_GLOSSY_SKY;
-        }
-    }
-    if has_lut {
-        flags |= F_LUT;
-    }
-    if o.exr {
-        flags |= F_EXR;
-    }
-    if o.show_cache {
-        flags |= F_SHOW_CACHE;
-    }
-    if !o.shade_all {
-        flags |= F_ONCE;
-    }
-    // sun shadows in one closest-hit walk over opaque and transparent casters (13 ms less on the first test pass, the same
-    // picture); --debug shadow-twostep restores the any-hit + transparent walk
-    flags |= F_SH_ONEWALK;
-    for d in o.debug.split(',') {
-        flags |= match d {
-            "primary" => F_DBG_PRIMARY,
-            "noshadow" => F_DBG_NOSHADOW,
-            "norefl" => F_DBG_NOREFL,
-            "traversal" => F_DBG_TRAVERSAL,
-            "cache-sunray" => F_CACHE_SUNRAY,
-            "no-tiebreak" => F_NO_TIEBREAK,
-            "tie-all" => F_TIE_ALL,
-            "sun16" => F_SUN16,
-            "sunref" => F_SUNREF,
-            "lamps-all" => F_LAMPS_ALL,
-            "nosun" => {
-                flags &= !F_SUN;
-                0
-            }
-            "shadow-twostep" => {
-                flags &= !F_SH_ONEWALK;
-                0
-            }
-            "id" => F_DBG_ID | F_EXR,
-            _ => 0,
-        };
-    }
+    let mem = |what: &str| crate::book::line(what, &gpu.device);
+    // (all vertices and triangles lie in shared buffers alone; the CPU reads them there)
+    let (pos, nrm, uv, idx): (&[[f32; 3]], &[[f32; 3]], &[[f32; 2]], &[u32]) = (Gpu::read(&b_pos, nv), Gpu::read(&b_nrm, nv), Gpu::read(&b_uv, nv), Gpu::read(&b_idx, ni));
+    let attr_dat: &[f32] = Gpu::read(&b_adat, n_attr);
 
     crate::prof::phase("output buffers");
     // ---- frames
@@ -475,69 +59,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let (out_pool, seen_pool, keep_pool) = (gpu::Pool::new((w * h * 4) as usize, true), gpu::Pool::new((w * h) as usize * 28 + 16 + (w.div_ceil(2) * h.div_ceil(2)) as usize * 16, false), gpu::Pool::new((w * h) as usize * 16, false));
     let b_outf = gpu.buffer(if o.exr || o.pick.is_some() || o.tween > 1 { w as usize * h as usize * 16 } else { 16 });
 
-    // writer threads (JPEG 95 / EXR)
-    // a bounded queue: at most 8 frames wait for the writers (memory stays flat on long runs)
-    let (tx, rx) = mpsc::sync_channel::<(PathBuf, u32, u32, Arc<gpu::Lent>, bool, Option<Vec<f32>>)>(8);
-    let rx = Arc::new(Mutex::new(rx));
-    let broken = Arc::new(crate::room::Broken::default()); // The first writer's error stops everything
-    let (raw, no_jpeg) = (o.raw, o.no_jpeg);
-    let writers: Vec<_> = (0..4)
-        .map(|_| {
-            let (rx, broken) = (rx.clone(), broken.clone());
-            std::thread::spawn(move || -> Result<(), String> {
-                let write = || -> Result<(), String> { loop {
-                    let job = rx.lock().unwrap().recv();
-                    let Ok((p, w, h, out, mirror, lin)) = job else { return Ok(()) };
-                    if broken.get().is_some() {
-                        return Ok(());
-                    }
-                    // (a picture that could not be finished does not stay behind)
-                    let cut = |p: &std::path::Path, e: String| {
-                        let _ = std::fs::remove_file(p);
-                        crate::room::sentence(p, e)
-                    };
-                    let tj = Instant::now();
-                    let mut rgb = vec![0u8; (w * h * 3) as usize];
-                    let row = |d: &mut [u8], s: &mut dyn Iterator<Item = &[u8; 4]>| d.chunks_exact_mut(3).zip(s).for_each(|(d, s)| d.copy_from_slice(&s[..3]));
-                    for (d, s) in rgb.chunks_exact_mut(w as usize * 3).zip(Gpu::read::<[u8; 4]>(&out, (w * h) as usize).chunks_exact(w as usize)) {
-                        if mirror { row(d, &mut s.iter().rev()) } else { row(d, &mut s.iter()) }
-                    }
-                    drop(out);
-                    if raw {
-                        std::fs::write(p.with_extension("rgb"), &rgb).map_err(|e| cut(&p.with_extension("rgb"), e.to_string()))?;
-                    }
-                    if !no_jpeg {
-                    let f = std::fs::File::create(&p).map_err(|e| crate::room::sentence(&p, e))?;
-                    let mut bw = std::io::BufWriter::new(f);
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bw, 95).encode(&rgb, w, h, image::ExtendedColorType::Rgb8).map_err(|e| cut(&p, e.to_string()))?;
-                    std::io::Write::flush(&mut bw).map_err(|e| cut(&p, e.to_string()))?; // a drop would hide a full disk
-                    }
-                    if crate::prof::on() {
-                        crate::prof::JPEG_US.fetch_add(tj.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-                        crate::prof::JPEG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if let Some(lin) = lin {
-                        // (under another name until it is whole: whoever waits for the file never reads half of it)
-                        let (pe, part) = (p.with_extension("exr"), p.with_extension("exr.part"));
-                        exr::prelude::write_rgba_file(&part, w as usize, h as usize, |x, y| {
-                            let i = (y * w as usize + x) * 4;
-                            (lin[i], lin[i + 1], lin[i + 2], 1.0f32)
-                        })
-                        .map_err(|e| cut(&part, e.to_string()))?;
-                        std::fs::rename(&part, &pe).map_err(|e| crate::room::sentence(&pe, e))?;
-                    }
-                } };
-                let r = write();
-                if let Err(e) = &r {
-                    broken.set(e.clone());
-                }
-                r
-            })
-        })
-        .collect();
-    drop(rx); // (the writers alone hold it: without them `send` fails instead of waiting for ever)
+    let (tx, broken, writers) = writers(o);
 
-    let mut stats = Stats { load_ms, upload_ms, blas_ms, cache_ms: vec![], cache_points: 0, cache_hash: 0, frame_gpu_ms: vec![], frame_wall_ms: vec![] };
+    let mut stats = Stats { load_ms, upload_ms, blas_ms: 0.0, cache_ms: vec![], cache_points: 0, cache_hash: 0, frame_gpu_ms: vec![], frame_wall_ms: vec![] };
     crate::prof::phase("layout of the light points and the stage plan");
     let base: Vec<ObjState> = j.objects.iter().enumerate().map(|(i, ob)| ObjState { mesh: sc.mesh_of[i], matrix: ob.matrix, visible: ob.visible, mats: sc.mats_of[i].clone() }).collect();
     // objects that never change over the rendered frames are merged into one BLAS per ray mask (multi-geometry):
@@ -675,7 +199,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let mut gl_cache: Vec<GLight> = Vec::new();
         for &li in &light_ids {
             let ov = tr.lights.iter().find(|x| x.0 == li).map(|x| &x.1);
-            let own = own_light.iter().position(|x| *x == li);
+            let own = own_light.iter().position(|x| *x == li).map(|s| if group.is_some() { 0 } else { s });
             let mut g = make_glight(&j.lights[li], ov, own.map_or(-1, |s| s as i32), light_cutoff);
             if force_shadow {
                 g.u[3] = 1.0;
@@ -688,7 +212,16 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 g.p[2] = 1.0;
             }
             gl_render.push(g);
-            if let Some(s) = own {
+            if let (Some(_), Some(top)) = (own, group) {
+                let mut r = make_glight(&j.lights[li], sc.tracks[top].lights.iter().find(|x| x.0 == li).map(|x| &x.1), 0, light_cutoff);
+                (0..3).for_each(|c| r.rad[c] *= light_scale);
+                let (now, full) = (g.rad[0].max(g.rad[1]).max(g.rad[2]), r.rad[0].max(r.rad[1]).max(r.rad[2]));
+                if full > 0.0 { // (a black lamp says nothing about the factor)
+                    coef[..3].fill([now / full, now / full, now / full, 0.0]);
+                }
+                g.rad = r.rad;
+                g.p[3] = r.p[3];
+            } else if let Some(s) = own {
                 coef[s] = [g.rad[0], g.rad[1], g.rad[2], 0.0];
                 (g.rad[0], g.rad[1], g.rad[2]) = (1.0, 1.0, 1.0);
             }
@@ -697,156 +230,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         Ok(FrameSet { mats, transp, mats_cache, params, params_cache, coef, sun_irr, sun_dir, sun_tan, gl_render, gl_cache })
     };
 
-    // ---- The shot's instances (every object that shows a mesh in any frame, for the whole shot) and its key
-    // stage (the middle frame of tracks.json). The cache of any frame = the key stage's cache, recomputed where the
-    // frame differs from the key (a pure function of the frame's stage and the shot; see `cache_touch` in the shaders).
-    let mut obj_meshes_all: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); j.objects.len()];
-    for (oi, st) in base.iter().enumerate() {
-        if let Some(m) = st.mesh {
-            obj_meshes_all[oi].insert(m);
-        }
-    }
-    for tr in &sc.tracks {
-        for ov in &tr.objects {
-            if let (Some(m), true) = (ov.mesh, ov.object < j.objects.len()) {
-                obj_meshes_all[ov.object].insert(m);
-            }
-        }
-    }
-    let inst_objs: Vec<usize> = (0..j.objects.len()).filter(|&oi| obj_meshes_all[oi].iter().any(|&m| m < gm.len() && gm[m].tri_count > 0)).collect();
-    let mut tframes: Vec<i32> = sc.tracks.iter().map(|t| t.frame).collect();
-    tframes.sort_unstable();
-    let Some(&key_frame) = tframes.get(tframes.len() / 2) else { return Err("tracks.json has no frames".into()) };
+    let Shot { inst_objs, key_frame, key_state, key_mesh, src, obj_meshes, pre, lay, total, ctri, b_ctri, mut slot_mesh, key_hidden, one_grid, mut unmarked, no_place, b_pts, mut groups_of, ngroups, k_of, rattles, moves, tie_marks, unsure, places, together } = plan_shot(o, &sc, &gpu, &mut gm, &b_gm, &base, &base_mats, graphs.as_ref(), bend.as_ref(), &dynamic, (w, h), &state_of, nrm, nslots)?;
     let key_tr = sc.tracks.iter().find(|t| t.frame == key_frame).unwrap();
-    let mut key_state = state_of(key_tr);
-    let key_mesh: Vec<usize> = inst_objs.iter().map(|&oi| key_state[oi].mesh.filter(|&m| m < gm.len() && gm[m].tri_count > 0).unwrap_or_else(|| *obj_meshes_all[oi].iter().find(|&&m| m < gm.len() && gm[m].tri_count > 0).unwrap())).collect();
-    for (k, &oi) in inst_objs.iter().enumerate() {
-        if key_state[oi].mesh != Some(key_mesh[k]) {
-            key_state[oi].mesh = Some(key_mesh[k]);
-            key_state[oi].visible = false;
-        }
-    }
-    // a mesh with the same triangles as the object's key mesh (a deformed copy) uses the key mesh's cache grid
-    let mut src: Vec<usize> = (0..gm.len()).collect();
-    for (k, &oi) in inst_objs.iter().enumerate() {
-        let km = key_mesh[k];
-        for &m in &obj_meshes_all[oi] {
-            if m != km && m < gm.len() && src[m] == m && src[km] == km && gm[m].tri_count == gm[km].tri_count && gm[m].vtx_count == gm[km].vtx_count && sc.meshes[m].idx == sc.meshes[km].idx {
-                src[m] = km;
-            }
-        }
-    }
-    let obj_meshes: Vec<Vec<usize>> = inst_objs.iter().enumerate().map(|(k, &oi)| {
-        let mut v = vec![key_mesh[k]];
-        v.extend(obj_meshes_all[oi].iter().copied().filter(|&m| m != key_mesh[k] && m < gm.len() && gm[m].tri_count > 0));
-        v
-    }).collect();
-    let mut uses: Vec<Vec<usize>> = vec![vec![]; gm.len()];
-    for (k, &oi) in inst_objs.iter().enumerate() {
-        for &m in &obj_meshes[k] {
-            if src[m] == m {
-                uses[m].push(oi);
-            }
-        }
-    }
-    mem("before layout");
-    let lt = Instant::now();
-    let mut texel = o.texel;
-    let vtx_mean = debug("vtx-mean"); // the older rule
-    // (what light can pass in any frame of the shot)
-    let clear: Vec<bool> = base_mats.1.iter().enumerate().map(|(mi, t)| *t || base_mats.0[mi].transmission > 0.0 || mi < j.materials.len() && graphs.as_ref().is_some_and(|g| g.lets_through(mi))).collect();
-    let culled: Vec<bool> = base_mats.0.iter().map(|m| m.flags & MF_CULL != 0).collect();
-    let pre = layout_pre(&sc, &key_state, &inst_objs, &uses, &gm, o.subject_max, (w, h), &clear, &culled);
-    let mut lay = make_layout(&pre, &gm, &src, &obj_meshes, texel, true, f32::MAX);
-    for _ in 0..8 {
-        if lay.total <= o.cache_budget {
-            break;
-        }
-        texel *= (lay.total as f32 / o.cache_budget as f32).sqrt().max(1.1);
-        lay = make_layout(&pre, &gm, &src, &obj_meshes, texel, true, f32::MAX);
-    }
-    // (the budget is met by the old rule for vertex meshes; the 0.3 to 0.5 M points of the new one come on top. Counted in, they made
-    // one scene's cells 8.1 cm instead of 7.4, and the shifted points left dark dabs at the foot of a wall)
-    if !vtx_mean {
-        lay = make_layout(&pre, &gm, &src, &obj_meshes, texel, false, f32::MAX);
-    }
-    // No cell wider than a NEAR_CELL of the picture where a camera comes close (at 0.7 m, cells of 6.5 cm were 270 pixels), for
-    // up to NEAR_POINTS points more
-    // (on; the patches it brought in a window frame's chambers came from `bury_len` in the shaders. REEVEE_NEAR_CELL=0 turns it off)
-    let near_cell = env_f("REEVEE_NEAR_CELL", 1.0 / 64.0);
-    if near_cell > 0.0 {
-        let (base, mut near) = (lay.total, near_cell);
-        for _ in 0..12 {
-            let l = make_layout(&pre, &gm, &src, &obj_meshes, texel, vtx_mean, near);
-            if l.total <= base + NEAR_POINTS {
-                eprintln!("cache: cells at most 1/{:.0} of the picture wide: {} points more", 1.0 / near, l.total - base);
-                lay = l;
-                break;
-            }
-            near *= 1.4;
-        }
-    }
-    let lay = lay;
-    let total = lay.total;
-    {
-        let mut top: Vec<(u64, usize)> = key_mesh.iter().map(|&mi| (lay.block[mi] as u64, mi)).collect();
-        top.sort_unstable_by(|a, b| b.cmp(a));
-        eprintln!("cache: key stage = frame {key_frame}; subject box {:?}..{:?} m", pre.lo.to_array().map(|x| x.round()), pre.hi.to_array().map(|x| x.round()));
-        eprintln!("cache: largest blocks {}", top.iter().take(4).map(|(n, mi)| format!("{}={}{}", sc.meshes[*mi].name, n, if lay.vertex_mode[*mi] { "v" } else { "" })).collect::<Vec<_>>().join(" "));
-        eprintln!("cache texel near the subject: {:.1} cm", texel * 100.0);
-        eprintln!(
-            "cache layout: {} points ({} vertex-mode meshes of {}), {} open meshes with a back-side copy, {} closed shells turned inside out (their outside is cached), {} mesh variants on their key mesh's grid, {:.0} ms CPU",
-            total,
-            lay.vertex_mode.iter().filter(|&&v| v).count(),
-            gm.len(),
-            lay.two_sided.iter().filter(|&&v| v).count(),
-            pre.flipped_shells,
-            (0..gm.len()).filter(|&m| src[m] != m).count(),
-            lt.elapsed().as_secs_f64() * 1e3
-        );
-    }
-    for (mi, g) in gm.iter_mut().enumerate() {
-        g.cache_vertex_mode = lay.vertex_mode[mi] as u32;
-        g.cache_two_sided = lay.two_sided[mi] as u32;
-        g.cache_half = if lay.two_sided[mi] { lay.block[mi] / 2 } else { 0 };
-    }
-    Gpu::write(&b_gm, &gm);
-    // with the triangles' solids in the high bits (cache_place)
-    let ctri: Vec<[u32; 2]> = {
-        let mut v = lay.ctri.clone();
-        for (mi, g) in gm.iter().enumerate() {
-            // (a deformed copy has its key mesh's marks, as it has its grid. It had none, so every second stage of the tape counted as open)
-            for (t, &f) in pre.solid[src[mi]].iter().enumerate() {
-                v[g.tri_off as usize + t][1] |= f;
-            }
-            for (t, _) in bend.iter().flat_map(|b| b.tris[mi].iter().enumerate()).filter(|x| *x.1) {
-                v[g.tri_off as usize + t][1] |= 0x2000_0000;
-            }
-        }
-        v
-    };
-    let b_ctri = gpu.buffer_from(&ctri);
-    let mut slot_mesh: Vec<usize> = key_mesh.clone();
-    // An object the key stage does not show: no camera was asked about its points there, so its key mesh has them looked at when it is shown, as
-    // every other mesh has. (Seen in the one frame with such a mesh: its points copied their neighbours', streaks along the plaster's edge)
-    let key_hidden: Vec<bool> = inst_objs.iter().map(|&oi| !key_state[oi].visible).collect();
-    let mut unmarked = key_hidden.clone();
-    // written object by object into the Metal buffer (as one list first, it cost 550 MB more for a moment)
-    let no_place = debug("no-place");
-    let b_pts = gpu.buffer(if o.no_cache { 16 } else { total * 16 });
-    if !o.no_cache {
-        for (k, &km) in key_mesh.iter().enumerate() {
-            Gpu::write_at(&b_pts, lay.inst_base[k] as usize, &obj_points(&lay, &pre, &src, &gm, k, km, dynamic[inst_objs[k]] && !no_place, false));
-        }
-    }
-    mem("points");
-    let mut groups_of = rep_groups(&lay, &gm, &slot_mesh, env_f("REEVEE_REP_GROUP", REP_GROUP as f32) as u32);
-    let ngroups = groups_of.len();
-    let k_of: std::collections::HashMap<usize, usize> = inst_objs.iter().enumerate().map(|(k, &oi)| (oi, k)).collect();
-
-    // objects that only rattle: over the whole shot no vertex is ever further than --cache-attach from its key place. The
-    // light cache leaves them there. Decided per shot, not per frame: an object that travels further is followed from
-    // its first millimetre, so nothing jumps when it passes the limit.
     let move_of = |k: usize, st: &ObjState| -> Option<f32> {
         let (oi, m) = (inst_objs[k], st.mesh?);
         if m >= gm.len() || src[m] != src[key_mesh[k]] {
@@ -854,86 +239,6 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         }
         let (a, b, ma, mb) = (&sc.meshes[key_mesh[k]], &sc.meshes[m], &key_state[oi].matrix, &st.matrix);
         Some(a.pos.iter().zip(&b.pos).map(|(p, q)| (xf_point(ma, Vec3::from(*p)) - xf_point(mb, Vec3::from(*q))).length()).fold(0f32, f32::max))
-    };
-    let mut rattles = vec![!o.cache_full; inst_objs.len()];
-    for tr in &sc.tracks {
-        let st = state_of(tr);
-        for ov in &tr.objects {
-            if let Some(&k) = k_of.get(&ov.object) {
-                rattles[k] = rattles[k] && (ov.mesh.is_none() && ov.matrix.is_none() || st[ov.object].mesh.is_none() || move_of(k, &st[ov.object]).is_some_and(|d| d <= o.cache_attach));
-            }
-        }
-    }
-
-    // Objects that are ever in another place or shape than at the key stage (a change of material or visibility is none)
-    let mut moves = vec![false; j.objects.len()];
-    for tr in &sc.tracks {
-        for ov in &tr.objects {
-            if let Some(&k) = k_of.get(&ov.object) {
-                let key = &key_state[ov.object];
-                moves[ov.object] |= ov.matrix.is_some_and(|m| m != key.matrix) || ov.mesh.is_some_and(|m| m != key_mesh[k]);
-            }
-        }
-    }
-    // (an override in some frames only leaves the others at scene.json's place, so that is compared too)
-    for &oi in &inst_objs {
-        moves[oi] |= base[oi].mesh.is_some() && (base[oi].matrix != key_state[oi].matrix || base[oi].mesh != key_state[oi].mesh);
-    }
-
-    // their places over the whole shot, mesh by mesh: (object, mesh, places). An object is checked at every hit (`unsure`) only if it shares
-    // a mesh with another one or has too many places to look at
-    // (--debug tie-old: every hit is checked and the nearest wins to the last bit)
-    let tie_marks = !debug("tie-old");
-    let mut unsure = if tie_marks { moves.clone() } else { vec![true; moves.len()] };
-    let mut places: Vec<(usize, usize, Vec<M4>)> = Vec::new();
-    if tie_marks && !debug("tie-movers") {
-        let mut users = vec![0u32; gm.len()];
-        obj_meshes.iter().flatten().for_each(|&m| users[m] += 1);
-        let mut budget = 1_500_000usize;
-        for (k, &oi) in inst_objs.iter().enumerate().filter(|x| moves[*x.1]) {
-            let mut mine: Vec<(usize, usize, Vec<M4>)> = Vec::new();
-            let mut add = |m: Option<usize>, x: &M4| {
-                let Some(m) = m.filter(|&m| m < gm.len() && gm[m].tri_count > 0) else { return };
-                match mine.iter_mut().find(|p| p.1 == m) {
-                    Some(p) => if !p.2.contains(x) { p.2.push(*x) },
-                    None => mine.push((oi, m, vec![*x])),
-                }
-            };
-            add(Some(key_mesh[k]), &key_state[oi].matrix);
-            add(base[oi].mesh, &base[oi].matrix);
-            for ov in sc.tracks.iter().flat_map(|t| &t.objects).filter(|ov| ov.object == oi) {
-                add(ov.mesh.or(base[oi].mesh), &ov.matrix.unwrap_or(base[oi].matrix));
-            }
-            let n: usize = mine.iter().map(|p| gm[p.1].tri_count as usize * p.2.len()).sum();
-            if n <= budget && mine.iter().all(|p| users[p.1] == 1) {
-                budget -= n;
-                unsure[oi] = false;
-                places.extend(mine);
-            }
-        }
-    }
-    // which places are ever in the picture together (an object that only rattles is also seen by the light at its key place)
-    let together: Vec<[(usize, usize); 2]> = {
-        let mut set: std::collections::BTreeSet<[(usize, usize); 2]> = Default::default();
-        let find = |oi: usize, m: Option<usize>, x: &M4| places.iter().position(|p| p.0 == oi && Some(p.1) == m).and_then(|a| places[a].2.iter().position(|y| y == x).map(|b| (a, b)));
-        let movers: Vec<usize> = inst_objs.iter().copied().filter(|&oi| moves[oi] && !unsure[oi]).collect();
-        let mut stage = |at: Vec<(usize, (usize, usize))>| {
-            for (i, a) in at.iter().enumerate() {
-                for b in &at[i + 1..] {
-                    if a.0 != b.0 {
-                        set.insert([a.1.min(b.1), a.1.max(b.1)]);
-                    }
-                }
-            }
-        };
-        let of = |oi: usize, st: &ObjState| find(oi, st.mesh, &st.matrix).map(|x| (oi, x));
-        if movers.len() > 1 {
-            for tr in &sc.tracks {
-                let st = state_of(tr);
-                stage(movers.iter().flat_map(|&oi| [of(oi, &st[oi]), of(oi, &key_state[oi]).filter(|_| rattles[k_of[&oi]])]).flatten().collect());
-            }
-        }
-        set.into_iter().collect()
     };
 
     // instances of a stage, in inst_objs order (an object without a mesh this frame keeps its key mesh, hidden)
@@ -997,111 +302,22 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     // the static objects (never changed by the shot) merged into one BLAS per ray mask, from the key stage
     let key_fs = frame_set(key_tr)?;
     let (key_gi, key_descs, key_imats) = instances(&key_state, &key_fs);
-    let (gblas, groups, b_tmat) = {
-        let mut groups: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
-        for (k, &oi) in inst_objs.iter().enumerate() {
-            if !dynamic[oi] && key_descs[k].mask != 0 {
-                groups.entry(key_descs[k].mask).or_default().push(oi);
-            }
-        }
-        let mut wpos: Vec<[f32; 3]> = Vec::new();
-        let mut plans: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-        for objs in groups.values() {
-            let mut p = Vec::new();
-            for &oi in objs {
-                let mi = key_mesh[k_of[&oi]];
-                let off = wpos.len();
-                for v in &sc.meshes[mi].pos {
-                    wpos.push(xf_point(&key_state[oi].matrix, Vec3::from(*v)).into());
-                }
-                p.push((off, gm[mi].idx_off as usize, gm[mi].tri_count as usize));
-            }
-            plans.push(p);
-        }
-        // Where on which triangles a hit needs a second query (tie.rs), as bits 12-15 of their material slot. An object that moves is
-        // not looked at: all its hits are checked (bit 30 of mat_count). Taken from the key stage and all of tracks.json: the same in any run.
-        crate::prof::phase("coincident triangles");
-        let tt = Instant::now();
-        let mut tris: Vec<[Vec3; 3]> = Vec::new();
-        let mut at: Vec<u32> = Vec::new();
-        // per triangle: its object, and its group's number + 1 if it may be left out of the rays' geometry (0: may not)
-        let mut of: Vec<(u32, u32)> = Vec::new();
-        let mut first_of: std::collections::HashMap<usize, usize> = Default::default();
-        let solid = |k: usize| key_gi[k].mat_count & 0x8000_0000 == 0;
-        for (k, &oi) in inst_objs.iter().enumerate() {
-            if tie_marks && !moves[oi] {
-                let m = &sc.meshes[key_mesh[k]];
-                let g = groups.keys().position(|&x| x == key_descs[k].mask).filter(|_| !dynamic[oi] && solid(k)).map_or(0, |g| g as u32 + 1);
-                first_of.insert(oi, tris.len());
-                of.resize(tris.len() + m.idx.len() / 3, (k as u32, g));
-                let p: Vec<Vec3> = m.pos.iter().map(|v| xf_point(&key_state[oi].matrix, Vec3::from(*v))).collect();
-                tris.extend(m.idx.chunks_exact(3).map(|t| [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]]));
-                at.extend((0..m.idx.len() as u32 / 3).map(|t| gm[key_mesh[k]].tri_off + t));
-            }
-        }
-        if std::env::var("REEVEE_TIE_LIST").is_ok() {
-            places.iter().enumerate().for_each(|(i, p)| eprintln!("  mover {i} = {} ({})", j.objects[p.0].name, sc.meshes[p.1].name));
-        }
-        let movers: Vec<crate::tie::Mover> = places.iter().map(|(_, mi, ms)| {
-            let m = &sc.meshes[*mi];
-            at.extend((0..gm[*mi].tri_count).map(|t| gm[*mi].tri_off + t));
-            let square = |x: &M4| mat3_of(x).transpose() * mat3_of(x);
-            crate::tie::Mover {
-                poses: ms.iter().map(|x| {
-                    let p: Vec<Vec3> = m.pos.iter().map(|v| xf_point(x, Vec3::from(*v))).collect();
-                    m.idx.chunks_exact(3).map(|t| [p[t[0] as usize], p[t[1] as usize], p[t[2] as usize]]).collect()
-                }).collect(),
-                rigid: ms.iter().all(|x| square(x).abs_diff_eq(square(&ms[0]), 1e-5)),
-            }
-        }).collect();
-        let mut seen = vec![false; tmat.len()];
-        if std::env::var("REEVEE_TIE_LIST").is_ok() {
-            inst_objs.iter().enumerate().for_each(|(k, &oi)| eprintln!("  #{k} {}", j.objects[oi].name));
-        }
-        let found = crate::tie::marks(&tris, &of, !debug("tie-keep"), &movers, &together);
-        let marks = &found.slot;
-        let mut tcells = vec![0u32; tmat.len()];
-        for ((&m, &t), &c) in marks.iter().zip(&at).zip(&found.cells) {
-            // (a mesh that several objects show: the widest rim, and marked as a whole if one of them is)
-            let v = &mut tmat[t as usize];
-            let old = if seen[t as usize] { *v } else { 0x7000 };
-            tcells[t as usize] = if seen[t as usize] { 0 } else { c };
-            seen[t as usize] = true;
-            *v = (*v & 0xfff) | (old & 0x7000).min(m & 0x7000) | ((old | m) & 0x8000);
-        }
-        // behind the slots, from the next word on: a word per triangle (tie::Marks::cells), then the cells' bits
-        let b_tmat = gpu.buffer(tmat.len() * 2 + (tcells.len() + found.bits.len()) * 4);
-        Gpu::write(&b_tmat, &tmat);
-        Gpu::write_at(&b_tmat, tmat.len() / 2, &tcells);
-        Gpu::write_at(&b_tmat, tmat.len() / 2 + tcells.len(), &found.bits);
-        // the covered faces: triangles without an area in the merged geometry, so that the others keep their numbers
-        let mut widx: Vec<u32> = Vec::new();
-        let mut cut: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-        for (objs, p) in groups.values().zip(&plans) {
-            cut.push(objs.iter().zip(p).map(|(oi, &(off, i0, n))| {
-                let at = widx.len();
-                widx.extend_from_slice(&idx[i0..i0 + n * 3]);
-                for t in 0..n {
-                    if first_of.get(oi).is_some_and(|f| found.gone[f + t]) {
-                        widx[at + t * 3 + 1] = widx[at + t * 3];
-                        widx[at + t * 3 + 2] = widx[at + t * 3];
-                    }
-                }
-                (off, at, n)
-            }).collect());
-        }
-        eprintln!("coincident: {} faces covered by another object's are left out; {} of {} still triangles marked ({} touching pairs, {} KB of cells), {} moving objects ({} places) looked at, {} checked always, {:.0} ms CPU", found.gone.iter().filter(|&&g| g).count(), found.marked, tris.len(), found.pairs, found.bits.len() / 256, inst_objs.iter().filter(|&&oi| moves[oi] && !unsure[oi]).count(), places.iter().map(|p| p.2.len()).sum::<usize>(), inst_objs.iter().filter(|&&oi| unsure[oi]).count(), tt.elapsed().as_secs_f64() * 1e3);
-        crate::prof::phase("lights and stage tables");
-        let bw = gpu.buffer_from(&wpos);
-        let (mut gb, gms) = gpu.build_blas_groups(&bw, &gpu.buffer_from(&widx), &cut);
-        let (whole, _) = gpu.build_blas_groups(&bw, &b_idx, &plans);
-        stats.blas_ms += gms;
-        eprintln!("static objects merged: {} objects into {} BLAS (by ray mask), {:.1} ms GPU", groups.values().map(|v| v.len()).sum::<usize>(), gb.len(), gms);
-        gb.extend(whole);
-        (gb, groups.into_iter().collect::<Vec<_>>(), b_tmat)
+    // an earlier build, a test: still objects whose mesh stands in the scene so many times stay instances of one structure (0: all still ones are written out into the merged one)
+    let often: Vec<bool> = {
+        let n = env_f("REEVEE_INSTANCE", 0.0) as usize;
+        let mut c = vec![0usize; gm.len()];
+        key_mesh.iter().for_each(|&m| c[m] += 1);
+        inst_objs.iter().enumerate().map(|(k, _)| n > 0 && c[key_mesh[k]] >= n && gm[key_mesh[k]].tri_count >= 1000).collect()
     };
+    let (gblas, whole_blas, groups, b_tmat, gms) = merge_still(o, &sc, &gpu, &gm, idx, &mut tmat, &b_idx, &inst_objs, &key_state, &key_mesh, &k_of, &dynamic, &moves, &places, &together, &unsure, tie_marks, &key_gi, &key_descs, &often);
+    stats.blas_ms += gms;
     let (tie_cells, tie_bits) = (tmat.len() as u32 / 2, tmat.len() as u32 / 2 + tmat.len() as u32);
     mem("merged BLAS");
+    let (blas, own_ms) = own_structures(&gpu, &gm, &blas_plan, &b_pos, &b_idx, &gblas, |k| dynamic[inst_objs[k]] || key_descs[k].mask == 0 || often[k], &obj_meshes);
+    stats.blas_ms += own_ms;
+    mem("BLAS per mesh");
+    // (the merged ones with the covered faces are for `cache_place` alone: kept only while it may still be asked)
+    let whole_blas = std::cell::RefCell::new(whole_blas);
     let all_blas: Vec<Accel> = blas.iter().chain(gblas.iter()).cloned().collect();
     // a stage's TLAS: the merged static groups, then every dynamic instance with a mask
     // `whole`: with the covered faces, which `cache_place` needs to tell a solid's inside from its outside
@@ -1111,7 +327,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let mut gobj: Vec<u32> = Vec::new();
         let mut in_group = vec![false; descs.len()];
         for (g, (mask, objs)) in groups.iter().enumerate() {
-            tdescs.push(InstDesc { transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], options: gpu::as_options(*mask), mask: *mask, ift_offset: 0, as_index: (blas.len() + g + if whole { groups.len() } else { 0 }) as u32 });
+            tdescs.push(InstDesc { transform: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], options: gpu::as_options(*mask), mask: *mask, ift_offset: 0, as_index: (blas.len() + g) as u32 });
             tbase.push(gobj.len() as u32);
             for oi in objs {
                 let k = k_of[oi];
@@ -1127,7 +343,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             }
         }
         let bd = gpu.buffer_from(&tdescs);
-        let t = gpu.build_tlas(&all_blas, &bd, tdescs.len());
+        let t = if whole {
+            gpu.build_tlas(&blas.iter().chain(whole_blas.borrow().iter()).cloned().collect::<Vec<_>>(), &bd, tdescs.len())
+        } else {
+            gpu.build_tlas(&all_blas, &bd, tdescs.len())
+        };
         (t, gpu.buffer_from(&tbase), gpu.buffer_from(&gobj))
     };
     let make_tlas = |descs: &[InstDesc]| make_tlas_of(descs, false);
@@ -1152,13 +372,14 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     // Once over all points at the key stage; an object that shows another mesh gets it at its own stage.
     let place = |tl: &Accel, binst: &Buf, tbase: &Buf, gobj: &Buf, a: usize, b: usize| -> f64 {
         let (mut ms, mut start) = (0.0, a);
+        let list: Vec<Accel> = blas.iter().chain(whole_blas.borrow().iter()).cloned().collect();
         while start < b && !no_place {
             let end = (start + (1 << 20)).min(b);
             let range = [start as u32, end as u32];
             let cmd = gpu.queue.commandBuffer().unwrap();
             let bound = gpu::Bound {
                 tlas: tl,
-                blas: &all_blas,
+                blas: &list,
                 textures: &[],
                 buffers: vec![(1, &b_pos), (4, &b_idx), (6, &b_gm), (7, binst), (11, &b_ctri), (17, &b_pts), (20, tbase), (21, gobj)],
                 bytes: vec![(19, bytemuck::bytes_of(&range)), (12, if close { bytemuck::cast_slice(&cams) } else { bytemuck::bytes_of(&range) }), (14, bytemuck::bytes_of(if close { &ncams } else { &0u32 }))],
@@ -1175,6 +396,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     // the points in groups of the same number of rays (unseen, seen, close), so that no SIMD group waits for one long point; then
     // those that copy one; and where the seen ones and where the copies begin
     let npass = 1 + o.bounces.max(1) as usize;
+    let nsl = if group.is_some() { npass - 1 } else { nslots }; // (the group's light, each bounce's part by itself, as the local updates need them)
+    let nhs = if group.is_some() { 1 } else { nslots }; // (what is kept of an anchor and mixed: the group's light as one sum)
     let by_rays = |list: Option<&[u32]>| -> (Vec<u32>, usize, usize) {
         let pts: &[[u32; 4]] = Gpu::read(&b_pts, total);
         let class = |i: u32| { let p = &pts[i as usize]; if p[0] == u32::MAX { 0 } else if p[0] & PT_SMALL != 0 { 5 } else if p[0] & PT_SEEN != 0 { 2 + (p[2] >> 31) as usize } else if p[0] & PT_COPY != 0 { 4 } else { 1 } };
@@ -1368,7 +591,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let use_cache = !o.no_cache && total > 0;
     let pbuf: Vec<Buf> = (0..if use_cache { npass } else { 1 }).map(|_| gpu.buffer(if use_cache { total * 8 } else { 16 })).collect();
     let b_esun = gpu.buffer(if use_cache { total * 8 } else { 16 });
-    let b_slots = gpu.buffer(if use_cache { total * 8 * nslots.max(1) * npass.saturating_sub(1).clamp(1, 3) } else { 16 });
+    let b_slots = gpu.buffer(if use_cache && nslots > 0 { total * 8 * nslots * npass.saturating_sub(1).clamp(1, 3) } else { 16 });
     let b_eslot = gpu.buffer(if use_cache { total * 8 * (nslots + 1) } else { 16 });
     let b_lamp = gpu.buffer(if use_cache { total * 8 } else { 16 }); // this frame's lamps at every point (cache_lamps)
     let b_final = if use_cache && nslots > 0 { gpu.buffer(total * 8) } else { gpu.buffer(16) };
@@ -1384,6 +607,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     // the passes over all points (sel None) or a list of points; returns each pass's GPU ms
     let cflags = flags & !(F_SH_ONEWALK | F_LAMPS_ALL | F_ONCE);
     fixed[1].check(cflags)?;
+    let rough_mirrors = fixed[0].mirrors;
     let no_split = debug("no-split");
     let (b_psum, psum_len) = (std::cell::RefCell::new(gpu.buffer(16)), std::cell::Cell::new(16usize));
     let pass_rays = |pass: usize| match pass { 0 => o.cache_rays, 1 => (o.cache_rays / 2).max(16), p => (o.cache_rays2 >> (p - 2)).max(16) };
@@ -1419,6 +643,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             ..Default::default()
         }
     };
+    let around: std::cell::RefCell<Option<Buf>> = Default::default(); // what pass 1 takes for the light of pass 0, instead of that pass's own store
     let run_passes = |tl: &Accel, binst: &Buf, bimat: &Buf, tbase: &Buf, gobj: &Buf, sel: Option<(&Buf, usize)>, passes: std::ops::Range<usize>, sun_irr: [f32; 4], sun_dir: [f32; 4], nl: u32, change: Option<&Change>, wait: bool| -> Vec<f64> {
         let mut pass_ms = vec![0f64; npass];
         // Sorted by their number of rays
@@ -1453,7 +678,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let change = change.filter(|_| pass == 0);
             let near_by: Option<Vec<Accel>> = change.map(|c| all_blas.iter().chain(&c.blas).cloned().collect());
             let fr = Frame { box_lo: change.map_or([0.0; 4], |c| c.lo), box_hi: change.map_or([0.0; 4], |c| c.hi), ..pass_frame(pass, sun_irr, sun_dir, nl, sel.is_some() || ours.is_some()) };
-            let (cin, cout, cpp) = (&pbuf[pass.max(1) - 1], &pbuf[pass], &pbuf[pass.max(2) - 2]);
+            let around = around.borrow();
+            let (cin, cout, cpp) = (around.as_ref().filter(|_| pass == 1).unwrap_or(&pbuf[pass.max(1) - 1]), &pbuf[pass], &pbuf[pass.max(2) - 2]);
             let chunk = 1usize << 20;
             let mut start = 0;
             while start < n {
@@ -1474,6 +700,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 let cmd = gpu.queue.commandBuffer().unwrap();
                 let runs = if parts > 1 { vec![(&fshare, (end - start) * parts as usize), (&fgather, end - start)] } else { vec![(&fr, end - start)] };
                 for (fr, width) in runs {
+                crate::prof::sub(|| format!("{what} pass {pass}{}", if fr.split & 256 != 0 { ", sums" } else if fr.split > 1 { ", shared rays" } else if start >= copies { ", copies" } else { "" }));
                 let lights_now = b_lights_cache.borrow().clone();
                 let bound = gpu::Bound {
                     tlas: tl,
@@ -1498,7 +725,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         pass_ms
     };
     // (every pass, esun, the linear slots, the slot lamps' direct light)
-    let backup_bufs = |n: usize| -> Vec<Buf> { (0..npass + 1).map(|_| gpu.buffer(n * 8)).chain([nslots.max(1), nslots + 1].map(|c| gpu.buffer(n * 8 * c))).collect() };
+    let backup_bufs = |n: usize| -> Vec<Buf> { (0..npass + 1).map(|_| gpu.buffer(n * 8)).chain([nsl.max(1), nslots + 1].map(|c| gpu.buffer(n * 8 * c))).collect() };
     let need_run = |s: &Stage, fr: &Frame, b: &Buf, bl: &Buf, range: [u32; 2]| -> f64 {
         let cmd = gpu.queue.commandBuffer().unwrap();
         let bound = gpu::Bound {
@@ -1602,8 +829,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let slot_part = |pass: usize| if pass < 2 { 0 } else { 1 + (pass & 1) }; // (as SL_AT in the shaders)
     // Who takes whose is the same as long as the needs and the meshes are, so a shot whose light changes as a whole again and again (a test shot: 19 stages) works it out once;
     // and the GPU does the copying (a value taken from is never one that takes)
-    struct Fill { need: Vec<u8>, shown: Vec<usize>, from: Vec<Option<Buf>> }
+    // Object by object: only where needs, mesh or places changed since the last time (`old`: for each pass the objects to do again)
+    struct Fill { need: Vec<u8>, shown: Vec<usize>, from: Vec<Option<Buf>>, old: Vec<Vec<bool>> }
+    let new_places: std::cell::RefCell<Vec<usize>> = Default::default(); // objects whose points were written since then
     let filling: std::cell::RefCell<Option<Fill>> = Default::default();
+    let again = std::cell::Cell::new(true); // the light is computed as a whole more than once? (A group's hardly ever.) Else a pass's list goes as soon as it was used
     let fill = |nd: &[u8], pass: usize, shown: &[usize]| {
         let mut lists: Vec<(&Buf, usize)> = vec![(&pbuf[pass], 0)];
         if pass == 0 {
@@ -1613,10 +843,22 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             lists.extend((0..nslots).map(|s| (&b_slots, slot_part(pass) * nslots + s)));
         }
         let mut kept = filling.borrow_mut();
-        if kept.as_ref().is_none_or(|k| k.shown != shown || k.need != nd) {
-            *kept = Some(Fill { need: nd.to_vec(), shown: shown.to_vec(), from: vec![None; npass] });
+        let k = kept.get_or_insert_with(|| Fill { need: nd.to_vec(), shown: shown.to_vec(), from: vec![None; npass], old: vec![vec![true; shown.len()]; npass] });
+        let mut other = new_places.take();
+        if k.shown != shown || k.need != nd {
+            other.extend(par_pick(shown.len(), &|o| { let r = lay.inst_base[o] as usize..(lay.inst_base[o] + lay.caps[o]) as usize; k.shown[o] != shown[o] || k.need[r.clone()] != nd[r] }).iter().map(|&o| o as usize));
+            for &o in &other {
+                let r = lay.inst_base[o] as usize..(lay.inst_base[o] + lay.caps[o]) as usize;
+                k.need[r.clone()].copy_from_slice(&nd[r]);
+            }
+            k.shown.copy_from_slice(shown);
         }
-        let from = kept.as_mut().unwrap().from[pass].get_or_insert_with(|| gpu.buffer_from(&fill_from(&lay, nd, pass, Gpu::read(&b_pts, total), &Faces { pos: &pos, nrm: &nrm, idx: &idx, gm: &gm, mesh: shown }, env_f("REEVEE_OLD_FILL", 0.0) > 0.0)));
+        k.old.iter_mut().for_each(|v| other.iter().for_each(|&o| v[o] = true));
+        let from = k.from[pass].get_or_insert_with(|| { let b = gpu.buffer(total * 4); Gpu::bytes_mut(&b, total * 4).fill(0xff); b });
+        let which: Vec<usize> = (0..shown.len()).filter(|&o| std::mem::take(&mut k.old[pass][o]) && lay.caps[o] > 0).collect();
+        // (no command that reads the list is running: `run` waits)
+        fill_from(&lay, nd, pass, Gpu::read(&b_pts, total), &Faces { pos, nrm, idx, gm: &gm, mesh: shown }, env_f("REEVEE_OLD_FILL", 0.0) > 0.0, &which, bytemuck::cast_slice_mut(Gpu::bytes_mut(from, total * 4)));
+        let from = &*from;
         let cmd = gpu.queue.commandBuffer().unwrap();
         for (b, s) in lists {
             let p = [(s * total) as u32, total as u32];
@@ -1624,6 +866,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             gpu::encode_plain(&cmd, &gpu.fill, &bound, MTLSize { width: total, height: 1, depth: 1 }, MTLSize { width: 256, height: 1, depth: 1 });
         }
         crate::prof::run(&cmd, "compute");
+        drop(cmd);
+        if !again.get() {
+            k.from[pass] = None;
+            k.old[pass].fill(true);
+        }
     };
     // puts what pass `pass` added to the lamps' own light to the whole of it
     let add_part = |tl: &Accel, pass: usize| {
@@ -1845,7 +1092,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let fulls: Vec<&Buf> = pbuf.iter().chain([&b_esun, &b_esun]).collect();
         for (i, full) in fulls.iter().enumerate() {
             let last = i >= npass;
-            let prm = [n as u32, restore as u32, if i > npass { nslots as u32 + 1 } else if last { nslots as u32 } else { 0 }, total as u32];
+            let prm = [n as u32, restore as u32, if i > npass { nslots as u32 + 1 } else if last { nsl as u32 } else { 0 }, total as u32];
             let bound = gpu::Bound {
                 tlas: &all_blas[0],
                 blas: &[],
@@ -2239,7 +1486,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let mut prev_sig: Option<Vec<u8>> = None;
     let mut saved: Vec<(Buf, usize, Vec<Buf>)> = Vec::new();
     let mut key_rep = vec![vec![[0u16; 4]; ngroups]; npass];
-    let mut key_rep_slot = vec![vec![[0u16; 4]; ngroups]; nslots];
+    let mut key_rep_slot = vec![vec![[0u16; 4]; ngroups]; nsl];
     let mut e_floor = 0f32;
     let mut touch_memo: Option<(Vec<u8>, std::rc::Rc<Change>)> = None;
     let mut prev_coef: Option<[[f32; 4]; MAX_SLOTS]> = None;
@@ -2255,6 +1502,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     // The shadow rays and mirror images `lean_shade` leaves for later (shaders, Later): counts, and room for so many of each
     let later = fixed[0].rects && graphs.is_some();
     let mut b_later: Option<(Buf, Buf, [u32; 5])> = None;
+    let mut later_seen = LaterSeen::default();
     let mut b_lamps2: Option<(Buf, Buf)> = None;
     let mut b_quick: Option<(Buf, Buf, Buf, Buf, Buf, Buf)> = None;
     let vis_tex = if o.raster { Some(gpu.vis_targets(w, h, ns as u32)) } else { None };
@@ -2328,19 +1576,17 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let last = far.max(a + 1);
             let b = (a + 1..=last).rev().find(|&i| plan.get(&frames[i]).is_some_and(|p| p.0 == p.1)).unwrap_or(last);
             order.push(frames[b]);
-            let mut rows = vec![(a, b)];
-            while !rows.is_empty() {
-                let mut next = Vec::new();
-                for (x, y) in rows {
-                    if y - x > 1 {
-                        let m = (x + y) / 2;
-                        between.insert(frames[m], (frames[x], frames[y]));
-                        ends.insert(frames[m], (frames[a], frames[b]));
-                        order.push(frames[m]);
-                        next.extend([(x, m), (m, y)]);
-                    }
+            // (the first half whole, then the second: the same neighbours for every picture as row by row, but 6 pictures of a group of 16 are held at most instead of 17)
+            let by_rows = std::env::var("REEVEE_TW_ROWS").is_ok_and(|v| v == "1");
+            let mut rows = std::collections::VecDeque::from([(a, b)]);
+            while let Some((x, y)) = if by_rows { rows.pop_front() } else { rows.pop_back() } {
+                if y - x > 1 {
+                    let m = (x + y) / 2;
+                    between.insert(frames[m], (frames[x], frames[y]));
+                    ends.insert(frames[m], (frames[a], frames[b]));
+                    order.push(frames[m]);
+                    rows.extend(if by_rows { [(x, m), (m, y)] } else { [(m, y), (x, m)] });
                 }
-                rows = next;
             }
             a = b;
         }
@@ -2348,6 +1594,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     } else {
         frames
     };
+    let turn_of: std::collections::HashMap<i32, usize> = frames.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+    let mut asked_last: std::collections::HashMap<i32, usize> = Default::default(); // when the last picture that takes from this one is made
+    for (f, &(a, b)) in &between {
+        [a, b, ends[f].0, ends[f].1].iter().for_each(|k| { let t = asked_last.entry(*k).or_default(); *t = (*t).max(turn_of[f]); });
+    }
     if o.tween > 1 && no_tween.is_none() && frames.len() > 2 && between.len() * 2 < frames.len() {
         eprintln!("--tween: only {} of {} frames can be taken from others: the light has to be computed anew at the rest (the sun or a lamp moves or is switched, or --cache-every is small)", between.len(), frames.len());
     }
@@ -2359,18 +1610,20 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     };
     // an anchor -> the last of the frames, in their order here, that is mixed from it
     let last_use: std::collections::HashMap<usize, usize> = frames.iter().enumerate().flat_map(|(k, f)| plan.get(f).filter(|p| p.0 != p.1).into_iter().flat_map(move |p| [(p.0, k), (p.1, k)])).collect();
+    let mut drawn = 0; // (a frame that tracks.json does not have is no picture that anybody fetches)
     for (nth, &f) in frames.iter().enumerate() {
-        if !sorted {
-            crate::room::wait_for_turn(nth, o.ahead, &broken);
-        }
-        if broken.get().is_some() {
-            break; // (the other writers finish what they have begun; the error follows below)
-        }
-        let tf = Instant::now();
         let Some(tr) = sc.tracks.iter().find(|t| t.frame == f) else {
             eprintln!("frame {f}: not in tracks.json, skipped");
             continue;
         };
+        if !sorted {
+            crate::room::wait_for_turn(drawn, o.ahead, &broken);
+        }
+        if broken.get().is_some() {
+            break; // (the other writers finish what they have begun; the error follows below)
+        }
+        drawn += 1;
+        let tf = Instant::now();
         crate::prof::frame(f);
         crate::prof::phase("frame setup (tracks, materials, instances)");
         let state = state_of(tr);
@@ -2442,6 +1695,10 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         eprintln!("cache points: {nm} moved out of a solid, {nc} close to the camera (more rays)");
                     }
                     cache_ms_this += place_ms;
+                    // Points are placed again only where an object shows a mesh with another grid, or appears later (`to_place`, `grown`)
+                    if !key_hidden.contains(&true) && one_grid {
+                        whole_blas.borrow_mut().clear();
+                    }
                     for (k, ms) in obj_meshes.iter().enumerate() {
                         if ms.iter().any(|&m| m != key_mesh[k]) {
                             let a = lay.inst_base[k] as usize;
@@ -2460,13 +1717,13 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         }
                         h.add("graphs", graphs.as_ref().map(|g| format!("{}{}", crate::graph::NODES_METAL, g.source)).unwrap_or_default().as_bytes());
                         h.add("machine", gpu.machine().as_bytes());
-                        h.add("layout", bytemuck::cast_slice(&[total as u32, npass as u32, nslots as u32, cflags, o.cache_rays, o.cache_rays2, key_fs.gl_cache.len() as u32, acols.len() as u32]));
+                        h.add("layout", bytemuck::cast_slice(&[total as u32, npass as u32, nslots as u32 | (group.is_some() as u32) << 16, cflags, o.cache_rays, o.cache_rays2, key_fs.gl_cache.len() as u32, acols.len() as u32]));
                         h.add("world", bytemuck::cast_slice(&[key_fs.sun_irr, key_fs.sun_dir, ambient, [j.world.sky_strength, 0.0, 0.0, 0.0]]));
                         h.add("skyl", bytemuck::cast_slice(&sky_hash.done()));
-                        h.add("pos", bytemuck::cast_slice(&pos));
-                        h.add("nrm", bytemuck::cast_slice(&nrm));
-                        h.add("uv", bytemuck::cast_slice(&uv));
-                        h.add("idx", bytemuck::cast_slice(&idx));
+                        h.add("pos", bytemuck::cast_slice(pos));
+                        h.add("nrm", bytemuck::cast_slice(nrm));
+                        h.add("uv", bytemuck::cast_slice(uv));
+                        h.add("idx", bytemuck::cast_slice(idx));
                         h.add("tmat", bytemuck::cast_slice(&tmat));
                         // (every test switch: some leave points out, or mark them)
                         let mut sw: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("REEVEE_")).map(|(k, v)| format!("{k}={v}")).collect();
@@ -2485,7 +1742,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         h.add("mats", bytemuck::cast_slice(&key_fs.mats_cache));
                         h.add("params", bytemuck::cast_slice(&key_fs.params_cache));
                         h.add("lights", bytemuck::cast_slice(&key_fs.gl_cache));
-                        h.add("attr", bytemuck::cast_slice(&attr_dat));
+                        h.add("attr", bytemuck::cast_slice(attr_dat));
                         h.add("attrtab", bytemuck::cast_slice(&attr_tab));
                         for t in &sc.textures {
                             h.add(&format!("tex {} {} {}", t.w, t.h, t.srgb), bytemuck::cast_slice(&t.key));
@@ -2494,10 +1751,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     });
                     // a shot whose light never leaves the key stage's needs only the finished pass
                     let all = light_moves || o.cache_full;
+                    again.set(all && group.is_none());
                     let mut parts: Vec<(&Buf, usize)> = if all { pbuf.iter().chain([&b_esun]).map(|b| (b, total * 8)).collect() } else { vec![(&pbuf[npass - 1], total * 8)] };
                     parts.push((&b_eslot, total * 8 * (nslots + 1)));
                     if nslots > 0 {
-                        parts.push((&b_slots, total * 8 * nslots));
+                        parts.push((&b_slots, total * 8 * nsl));
                     }
                     let hit = store.as_ref().and_then(|(st, k)| st.load(*k, all, &mut parts.iter().map(|&(b, n)| Gpu::bytes_mut(b, n)).collect::<Vec<_>>()));
                     let run_key = |list: Option<&[u32]>, ps: std::ops::Range<usize>| {
@@ -2538,17 +1796,20 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                             if pass + 1 == npass && std::env::var("REEVEE_MARK_SKIPPED").is_ok() {
                                 // (test: what was left out glows magenta; a picture must show none of it)
                                 let v: &mut [[u16; 4]] = bytemuck::cast_slice_mut(Gpu::bytes_mut(&pbuf[pass], total * 8));
-                                fill_from(&lay, nd, pass, Gpu::read(&b_pts, total), &Faces { pos: &pos, nrm: &nrm, idx: &idx, gm: &gm, mesh: &key_mesh }, env_f("REEVEE_OLD_FILL", 0.0) > 0.0).iter().zip(v).filter(|(f, _)| **f != u32::MAX).for_each(|(_, v)| *v = [0x5640, 0, 0x5640, 0x3c00]);
+                                let all: Vec<usize> = (0..lay.caps.len()).collect();
+                                let mut from = vec![u32::MAX; total];
+                                fill_from(&lay, nd, pass, Gpu::read(&b_pts, total), &Faces { pos, nrm, idx, gm: &gm, mesh: &key_mesh }, env_f("REEVEE_OLD_FILL", 0.0) > 0.0, &all, &mut from);
+                                from.iter().zip(v).filter(|(f, _)| **f != u32::MAX).for_each(|(_, v)| *v = [0x5640, 0, 0x5640, 0x3c00]);
                                 continue;
                             }
                             if sparse { fill(nd, pass, &slot_mesh); }
-                            if nslots > 0 && pass > 2 { pm[pass] += add_part(&kt, pass - 1); }
-                            if nslots > 0 && pass > 1 && pass + 1 == npass { pm[pass] += add_part(&kt, pass); }
+                            if group.is_none() && nslots > 0 && pass > 2 { pm[pass] += add_part(&kt, pass - 1); }
+                            if group.is_none() && nslots > 0 && pass > 1 && pass + 1 == npass { pm[pass] += add_part(&kt, pass); }
                         }
                     }
                     cache_ms_this += pm.iter().sum::<f64>();
                     if let Ok(dir) = std::env::var("REEVEE_DUMP_CACHE") {
-                        // test: the key stage's buffers to files (two processes are compared by tools/cachediff.py)
+                        // test: the key stage's buffers to files (to compare two processes)
                         for (n, b, sz) in pbuf.iter().enumerate().map(|(i, b)| (format!("pass{i}"), b, 8)).chain([("esun".to_string(), &b_esun, 8), ("pts".to_string(), &b_pts, 16)]) {
                             std::fs::write(format!("{dir}/{n}.bin"), Gpu::read::<u8>(b, total * sz)).map_err(|e| e.to_string())?;
                         }
@@ -2582,8 +1843,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         for p in 0..npass {
                             key_rep[p][g] = Gpu::read::<[u16; 4]>(&pbuf[p], total)[r as usize];
                         }
-                        for s in 0..nslots {
-                            key_rep_slot[s][g] = Gpu::read::<[u16; 4]>(&b_slots, total * nslots)[s * total + r as usize];
+                        for s in 0..nsl {
+                            key_rep_slot[s][g] = Gpu::read::<[u16; 4]>(&b_slots, total * nsl)[s * total + r as usize];
                         }
                     }
                     // the light level below which a change is not visible: a share of the mean over the shot
@@ -2596,10 +1857,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     }
                     stats.cache_hash = hit.unwrap_or_else(|| {
                         let mut hs: Vec<u64> = pbuf.iter().chain([&b_esun]).map(|b| hash_buf(b, total)).collect();
-                        hs.push(hash_buf(&b_slots, total * nslots));
+                        hs.push(hash_buf(&b_slots, total * nsl));
                         hs.iter().fold(0u64, |a, &h| a.rotate_left(9) ^ h)
                     });
                     if let (Some((st, k)), None) = (&store, hit) {
+                        cache_ms_this += crate::prof::sent_ms(); // (ends the program if the GPU failed: such light must not be stored)
                         match st.save(*k, &Meta { all, cache_hash: stats.cache_hash }, &parts.iter().map(|&(b, n)| Gpu::read::<u8>(b, n)).collect::<Vec<_>>()) {
                             Ok(n) => cache_note.push_str(&format!(" (stored, {} MB)", n >> 20)),
                             Err(e) => eprintln!("warn: the cache is not stored: {e}"),
@@ -2609,6 +1871,17 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     crate::prof::phase("light update, CPU");
                     prev_sig = Some(Vec::new());
                     prev_coef = None;
+                    // Where the light is the same in the whole shot, only its last pass is asked from here on: the memory of the others goes back before the
+                    // buffers of the picture's size are made. (Metal's `MTLPurgeableState::Empty`: the buffers stay, their contents and their memory do not.)
+                    if !light_moves && !o.cache_full && o.ref_probe.is_none() {
+                        crate::prof::sent_ms();
+                        filling.borrow_mut().take();
+                        pbuf[..npass - 1].iter().chain([&b_esun, &b_pts, &b_seen]).for_each(|b| { MTLResource::setPurgeableState(&**b, MTLPurgeableState::Empty); });
+                        // The driver keeps what the GPU has just used for about a second more, longer than it takes to reach the first picture. A residency set that ends asks for it sooner
+                        // (measured in a scene with 20 million points: 900 MB back within half a second)
+                        gpu.let_go(pbuf[..npass - 1].iter().chain([&b_esun, &b_pts, &b_seen]));
+                    }
+                    mem("light");
                 }
                 let CacheStage { all_change, changed, changed_same_mats, changed_reach, attached, cgi, cdescs, geo_sig, sig } = cache_stage(state, fs, gi, descs, imats);
                 // (a small bright surface that moves or changes is a lamp to what sees it)
@@ -2630,6 +1903,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         let first = want == km && key_hidden[k] && changed.contains(&k);
                         if slot_mesh[k] != want || (first && unmarked[k]) {
                             let a = lay.inst_base[k] as usize;
+                            new_places.borrow_mut().push(k);
                             match key_pts.get(&k).filter(|_| want == km && !first) {
                                 Some(p) => {
                                     Gpu::write_at(&b_pts, a, p);
@@ -2745,7 +2019,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                                 didx.extend([0, 0, 0]);
                                 dplan[0] = vec![(0, 0, 1)]; // (all hidden; the masks are 0)
                             }
-                            let (dblas, _) = gpu.build_blas_groups(&b_pos, &gpu.buffer_from(&didx), &dplan);
+                            let (dblas, _) = gpu.build_blas_groups(&b_pos, &gpu.buffer_from(&didx), &dplan, false);
                             let ot = gpu.build_tlas(&dblas, &gpu.buffer_from(&od), od.len());
                             let nt = gpu.build_tlas(&dblas, &gpu.buffer_from(&nd), nd.len());
                             // both states together: one ray through it tells that most rays meet no change at all
@@ -2800,7 +2074,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                                 let mut own: Vec<u32> = Vec::new();
                                 for (t, c) in a.idx.chunks_exact(3).enumerate() {
                                     if c.iter().any(|&i| moved[i as usize]) {
-                                        tri_points(&lay, &gm, &idx, lay.inst_base[k], km, t, &mut own);
+                                        tri_points(&lay, &gm, idx, lay.inst_base[k], km, t, &mut own);
                                     }
                                 }
                                 own.iter().for_each(|&p| v[p as usize] = 15);
@@ -2945,7 +2219,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                                 }
                                 {
                                     let now: &[[u16; 4]] = Gpu::read(&pbuf[1], total);
-                                    let sl: &[[u16; 4]] = Gpu::read(&b_slots, total * nslots);
+                                    let sl: &[[u16; 4]] = Gpu::read(&b_slots, total * nsl);
                                     let (_, n0, bk) = saved.last().unwrap();
                                     let key: &[[u16; 4]] = Gpu::read(&bk[1], *n0);
                                     let ksl: &[[u16; 4]] = Gpu::read(&bk[npass + 1], *n0 * nslots);
@@ -2992,13 +2266,13 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                                     // group and its neighbours follow
                                     let last = p + 1 == npass;
                                     let now: &[[u16; 4]] = Gpu::read(&pbuf[p], total);
-                                    let sl: &[[u16; 4]] = Gpu::read(&b_slots, total * nslots);
+                                    let sl: &[[u16; 4]] = Gpu::read(&b_slots, total * nsl);
                                     let mut hot = vec![false; ngroups];
                                     let mut extra: Vec<u32> = Vec::new();
                                     for (g, &(_, _, r)) in groups_of.iter().enumerate() {
                                         let (mut a, mut b) = (half_rgb(&key_rep[p][g]), half_rgb(&now[r as usize]));
-                                        if last {
-                                            for s in 0..nslots {
+                                        if last || group.is_some() {
+                                            for s in 0..if group.is_some() { p } else { nslots } { // (the group's: the passes up to this one)
                                                 let (x, y) = (half_rgb(&key_rep_slot[s][g]), half_rgb(&sl[s * total + r as usize]));
                                                 for c in 0..3 {
                                                     a[c] += fs.coef[s][c] * x[c];
@@ -3063,11 +2337,22 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     // keep this anchor's result: in the buffers of an anchor that is no longer needed
                     let (b0, b1, b2) = match held.iter().position(|h| h.0 != ta && h.0 != tb2 && (o.tween < 2 || held.len() > 4 || last_use.get(&h.0).is_none_or(|&l| l < nth))) {
                         Some(q) => { let h = held.swap_remove(q); (h.1, h.2, h.3) }
-                        None => (gpu.buffer(total * 8), gpu.buffer(if nslots > 0 { total * 8 * nslots } else { 16 }), gpu.buffer(total * 8 * (nslots + 1))),
+                        None => (gpu.buffer(total * 8), gpu.buffer(if nslots > 0 { total * 8 * nhs } else { 16 }), gpu.buffer(total * 8 * (nslots + 1))),
                     };
                     par_copy(&b0, &pbuf[npass - 1], total);
                     par_copy(&b2, &b_eslot, total * (nslots + 1));
-                    if nslots > 0 {
+                    if group.is_some() {
+                        let cmd = gpu.queue.commandBuffer().unwrap();
+                        use objc2_metal::{MTLBlitCommandEncoder, MTLCommandEncoder};
+                        let blit = cmd.blitCommandEncoder().unwrap();
+                        blit.fillBuffer_range_value(&b1, objc2_foundation::NSRange::new(0, total * 8), 0);
+                        blit.endEncoding();
+                        let fr = Frame { npoints: total as u32, nslots: nsl as u32, ..Default::default() };
+                        let bound = gpu::Bound { tlas: &t, blas: &[], textures: &[], buffers: vec![(12, &b1), (18, &b1), (24, &b_slots)], bytes: vec![(13, bytemuck::bytes_of(&fr)), (25, bytemuck::cast_slice(&[[1f32; 4]; MAX_SLOTS]))], tex_slots: vec![] };
+                        gpu::encode_plain(&cmd, &gpu.combine, &bound, MTLSize { width: total, height: 1, depth: 1 }, MTLSize { width: 256, height: 1, depth: 1 });
+                        crate::prof::run(&cmd, "compute");
+                        cache_ms_this += gpu::gpu_ms(&cmd);
+                    } else if nslots > 0 {
                         par_copy(&b1, &b_slots, total * nslots);
                     }
                     held.push((ai, b0, b1, b2));
@@ -3078,8 +2363,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     let lt = Instant::now();
                     let w = match how_far { Some(w) => w, None => progress(ta, ti, tb2)? };
                     let (ha, hb) = (held.iter().find(|h| h.0 == ta).unwrap(), held.iter().find(|h| h.0 == tb2).unwrap());
-                    let mb = mix_buf.get_or_insert_with(|| (gpu.buffer(total * 8), gpu.buffer(if nslots > 0 { total * 8 * nslots } else { 16 })));
-                    let fr = Frame { npoints: total as u32, nslots: nslots as u32, ..Default::default() };
+                    let mb = mix_buf.get_or_insert_with(|| (gpu.buffer(total * 8), gpu.buffer(if nslots > 0 { total * 8 * nhs } else { 16 })));
+                    let fr = Frame { npoints: total as u32, nslots: nhs as u32, ..Default::default() };
                     let cmd = gpu.queue.commandBuffer().unwrap();
                     let bound = gpu::Bound {
                         tlas: &t,
@@ -3098,7 +2383,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     // around them (that anchor is always the loaded one).
                     // (the same for all pictures between the same two anchors: up to 15 looks at 16 million pairs saved)
                     if apart.as_ref().is_none_or(|x| x.0 != (ta, tb2, how_far.is_some())) {
-                        apart = Some(((ta, tb2, how_far.is_some()), far_apart(&ha.1, &hb.1, total, e_floor, if how_far.is_some() { f32::INFINITY } else { apart_rel }))); // (a lamp's change is no error of the mix)
+                        apart = Some(((ta, tb2, how_far.is_some()), far_apart(&ha.1, &hb.1, group.map(|_| (&ha.2, &hb.2)), total, e_floor, if how_far.is_some() { f32::INFINITY } else { apart_rel }))); // (a lamp's change is no error of the mix)
                     }
                     let mut list = apart.as_ref().unwrap().1.clone();
                     // and every point of an object that has turned by more than 10 degrees since either anchor (a fan)
@@ -3161,15 +2446,44 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         }
                         // (what is computed for a few points alone: with the key stage's small bright surfaces, if they stand still)
                         set_hot(hot_key.borrow().as_ref().filter(|h| (0..h.objs.len()).all(|k| !h.objs[k] || (gi[k].m == key_gi[k].m && gi[k].mesh == key_gi[k].mesh && descs[k].mask == key_descs[k].mask))));
-                        run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, nf)), 0..npass, fs.sun_irr, fs.sun_dir, fs.gl_cache.len() as u32, None, false);
-                        ms += crate::prof::sent_ms();
+                        let some = |ps| run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, nf)), ps, fs.sun_irr, fs.sun_dir, fs.gl_cache.len() as u32, None, false);
+                        if how_far.is_some() && npass > 1 {
+                            // Lamps or shining materials change on the way too, so the later anchor's light around these points is too weak or too strong: a wall that grew while the lamps
+                            // faded out fell 13 levels short just behind each anchor. So what the light around them differs by, mix less anchor, is added to what their first bounce meets: light adds up, so that is what they lack (a negative number is right too)
+                            some(0..1);
+                            ms += crate::prof::sent_ms();
+                            let (mix, end): (&[[u16; 4]], &[[u16; 4]]) = (Gpu::read(&mb.0, total), Gpu::read(&hb.1, total));
+                            let b = gpu.buffer(total * 8);
+                            par_copy(&b, &pbuf[0], total);
+                            let own = { let mut v = vec![0u64; total.div_ceil(64)]; list.iter().for_each(|&i| v[i as usize / 64] |= 1 << (i % 64)); v };
+                            par_each(bytemuck::cast_slice_mut::<u8, [u16; 4]>(Gpu::bytes_mut(&b, total * 8)), &|i, x| if mix[i] != end[i] && own[i / 64] >> (i % 64) & 1 == 0 {
+                                let (v, m, e) = (half_rgb(x), half_rgb(&mix[i]), half_rgb(&end[i]));
+                                (0..3).for_each(|c| { let y = v[c] + m[c] - e[c]; x[c] = half_of(y.abs()) | if y < 0.0 { 0x8000 } else { 0 } });
+                            });
+                            around.replace(Some(b));
+                            some(1..npass);
+                            ms += crate::prof::sent_ms();
+                            around.replace(None);
+                        } else {
+                            some(0..npass);
+                            ms += crate::prof::sent_ms();
+                        }
                         let one = |to: &Buf, from: &Buf, o: usize| {
                             let f: &[u64] = Gpu::read(from, o + total);
                             let t: &mut [u64] = bytemuck::cast_slice_mut(Gpu::bytes_mut(to, (o + total) * 8));
                             list.iter().for_each(|&i| t[o + i as usize] = f[o + i as usize]);
                         };
                         one(&mb.0, &pbuf[npass - 1], 0);
-                        (0..nslots).for_each(|s| one(&mb.1, &b_slots, s * total));
+                        if group.is_some() {
+                            let f: &[[u16; 4]] = Gpu::read(&b_slots, total * nsl);
+                            let t: &mut [[u16; 4]] = bytemuck::cast_slice_mut(Gpu::bytes_mut(&mb.1, total * 8));
+                            for i in list.iter().map(|&i| i as usize) {
+                                let v = (0..nsl).fold([0f32; 3], |v, s| { let x = half_rgb(&f[s * total + i]); [v[0] + x[0], v[1] + x[1], v[2] + x[2]] });
+                                t[i] = [half_of(v[0]), half_of(v[1]), half_of(v[2]), 0];
+                            }
+                        } else {
+                            (0..nslots).for_each(|s| one(&mb.1, &b_slots, s * total));
+                        }
                         if nslots == 0 {
                             one(&b_lamp, &b_eslot, 0);
                         } else if nlights > 0 {
@@ -3200,7 +2514,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 }
                 let (c_base, c_slots) = if mixed { let m = mix_buf.as_ref().unwrap(); (m.0.clone(), m.1.clone()) } else { (pbuf[npass - 1].clone(), b_slots.clone()) };
                 if nslots > 0 && prev_coef != Some(fs.coef) {
-                    let fr = Frame { npoints: total as u32, nslots: nslots as u32, ..Default::default() };
+                    let fr = Frame { npoints: total as u32, nslots: if mixed { nhs } else { nsl } as u32, ..Default::default() };
                     let cmd = gpu.queue.commandBuffer().unwrap();
                     let bound = gpu::Bound {
                         tlas: &t,
@@ -3390,12 +2704,14 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     let py = (cy - z * f.dot(cy)) * (2.0 / eh) + z * (2.0 * p.jit[1] / h as f32);
                     [z + px, z - px, z + py, z - py, z].map(|n| n.extend(-n.dot(eye) - if n == z { cam.clip_start } else { 0.0 }))
                 }).collect();
-                for (d, q) in vis_draws.iter_mut().zip(&vis_boxes) {
+                let look = |i: usize, d: &mut gpu::Draw| {
+                    let q = &vis_boxes[i];
                     d.5 = sides.iter().enumerate().fold(0, |m, (s, sides)| {
                         let out = sides.iter().any(|n| q.iter().all(|c| n.dot(c.extend(1.0)) < -1e-3 - 1e-4 * c.distance(Vec3::from_slice(&sps[s].cam_pos[..3]))));
                         m | (!out as u32) << s
                     });
-                }
+                };
+                if vis_draws.len() < 1000 { vis_draws.iter_mut().enumerate().for_each(|(i, d)| look(i, d)) } else { par_each(&mut vis_draws, &look) }
             }
             gpu::encode_vis(&gpu, &cmd, vt, dt, &b_idx, &vis_draws, &[(1, &b_pos), (7, b_inst.as_ref().unwrap())], &[(3, &b_uv), (4, &b_idx), (5, &b_tmat), (6, &b_gm), (7, b_inst.as_ref().unwrap()), (8, b_imat.as_ref().unwrap()), (9, &b_mat), (10, &b_tex)], &texs, bytemuck::bytes_of(&fr), &spb);
             if o.timing {
@@ -3463,6 +2779,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let two = later && quick_ok && ns == 16 && nlights <= 31 && env_f("REEVEE_TW_TWO", 1.0) > 0.0;
         if keep.is_some() && two { fr.pad6 = 2; fr.flags |= F_EXR; }
         let mut tween_count = None;
+        let mut tween_again: Option<Box<dyn Fn(&gpu::Cmd) + '_>> = None;
         let any_odd = tween_odd;
         // why this frame, one between two others, is drawn in full all the same
         let not = between.get(&f).and_then(|&(fa, fb)| {
@@ -3513,16 +2830,26 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let tp: [f32; 12] = [(f - fa) as f32 / (fb - fa) as f32, env_f("REEVEE_TW_HI", 20.0), env_f("REEVEE_TW_LO", 4.0), env_f("REEVEE_TW_SPREAD", 0.6), env_f("REEVEE_TW_LO2", 6.0), (env_f("REEVEE_TW_ONLY", 0.0) - 1.0).max(0.0), env_f("REEVEE_TW_SHARP", 0.2), env_f("REEVEE_TW_PANE", 0.3), env_f("REEVEE_TW_ENDS", 6.0).max(1e-3), env_f("REEVEE_TW_SHARP1", 0.4), env_f("REEVEE_TW_SAME", 4.0), env_f("REEVEE_TW_BOUND", 0.0)];
             let count = gpu.buffer(80);
             let places = b_places.get_or_insert_with(|| gpu.private_buffer(if o.exr { n * 16 } else { 16 }));
-            Gpu::write(&count, &[0u32; 20]);
-            let b = |buffers| gpu::Bound { tlas: tlas.as_ref().unwrap(), blas: &[], textures: &[], buffers, bytes: vec![(13, bytemuck::bytes_of(&fr)), (9, bytemuck::bytes_of(&cams)), (10, bytemuck::bytes_of(&tp)), (24, bytemuck::bytes_of(&te))], tex_slots: vec![(2, &lut_tex), (3, &vis_tex.as_ref().unwrap().0)] };
-            let (gr, tg) = (MTLSize { width: w as usize, height: h as usize, depth: 1 }, MTLSize { width: 8, height: 8, depth: 1 });
-            gpu::encode_plain(&cmd, &gpu.tween[0], &b(vec![(1, &b_pos), (4, &b_idx), (6, &b_gm), (7, b_inst.as_ref().unwrap()), (2, &ia), (3, &ib), (5, &finished[&fa].0), (8, &finished[&fb].0), (11, seen.as_ref().unwrap()), (12, finished[&fa].1.as_ref().unwrap()), (15, finished[&fb].1.as_ref().unwrap()), (14, &b_sps), (16, &*ab), (17, b_mir.as_ref().unwrap()), (18, &ie0), (19, &ie1), (20, &finished[&ea].0), (21, &finished[&eb].0), (22, finished[&ea].1.as_ref().unwrap()), (23, finished[&eb].1.as_ref().unwrap()), (25, finished[&fa].2.as_ref().unwrap()), (26, finished[&fb].2.as_ref().unwrap()), (27, finished[&ea].2.as_ref().unwrap()), (28, finished[&eb].2.as_ref().unwrap()), (29, keep.as_ref().unwrap()), (30, &*places)]), gr, tg);
-            gpu::encode_plain(&cmd, &gpu.tween[1], &b(vec![(15, &b_out8), (16, &*ab), (17, &*mk), (18, &b_outf), (11, &count), (12, seen.as_ref().unwrap())]), gr, tg);
-            if let (Some(la), Some(lb)) = (&finished[&fa].3, &finished[&fb].3) {
-                gpu::encode_plain(&cmd, &gpu.tween[6], &b(vec![(16, &*places), (17, &*mk), (18, &b_outf), (19, la), (20, lb)]), gr, tg);
-            }
-            gpu::encode_plain(&cmd, &gpu.tween[2], &b(vec![(17, &*mk), (16, &*ab)]), gr, tg);
-            gpu::encode_plain(&cmd, &gpu.tween[3], &b(vec![(16, &*ab), (18, qs), (11, &count), (12, seen.as_ref().unwrap())]), gr, tg);
+            // What these passes write, the drawing reads and writes over (`qs`: which pixels to draw): a picture drawn again needs them again. Up to an earlier build it went on with what was left
+            let encode = {
+                let (gpu, tlas, vis, inst, mir, seen, keep, finished) = (&gpu, tlas.as_ref().unwrap(), &vis_tex.as_ref().unwrap().0, b_inst.as_ref().unwrap(), b_mir.as_ref().unwrap(), seen.as_ref().unwrap(), keep.as_ref().unwrap(), &finished);
+                let (lut_tex, b_pos, b_idx, b_gm, b_sps, b_out8, b_outf) = (&lut_tex, &b_pos, &b_idx, &b_gm, &b_sps, &b_out8, &b_outf);
+                let (ab, mk, qs, places, count) = (ab.clone(), mk.clone(), qs.clone(), places.clone(), count.clone());
+                move |cmd: &gpu::Cmd| {
+                        Gpu::write(&count, &[0u32; 20]);
+                        let b = |buffers| gpu::Bound { tlas, blas: &[], textures: &[], buffers, bytes: vec![(13, bytemuck::bytes_of(&fr)), (9, bytemuck::bytes_of(&cams)), (10, bytemuck::bytes_of(&tp)), (24, bytemuck::bytes_of(&te))], tex_slots: vec![(2, lut_tex), (3, vis)] };
+                        let (gr, tg) = (MTLSize { width: w as usize, height: h as usize, depth: 1 }, MTLSize { width: 8, height: 8, depth: 1 });
+                        gpu::encode_plain(cmd, &gpu.tween[0], &b(vec![(1, b_pos), (4, b_idx), (6, b_gm), (7, inst), (2, &ia), (3, &ib), (5, &finished[&fa].0), (8, &finished[&fb].0), (11, seen), (12, finished[&fa].1.as_ref().unwrap()), (15, finished[&fb].1.as_ref().unwrap()), (14, b_sps), (16, &ab), (17, mir), (18, &ie0), (19, &ie1), (20, &finished[&ea].0), (21, &finished[&eb].0), (22, finished[&ea].1.as_ref().unwrap()), (23, finished[&eb].1.as_ref().unwrap()), (25, finished[&fa].2.as_ref().unwrap()), (26, finished[&fb].2.as_ref().unwrap()), (27, finished[&ea].2.as_ref().unwrap()), (28, finished[&eb].2.as_ref().unwrap()), (29, keep), (30, &places)]), gr, tg);
+                        gpu::encode_plain(cmd, &gpu.tween[1], &b(vec![(15, b_out8), (16, &ab), (17, &mk), (18, b_outf), (11, &count), (12, seen)]), gr, tg);
+                        if let (Some(la), Some(lb)) = (&finished[&fa].3, &finished[&fb].3) {
+                            gpu::encode_plain(cmd, &gpu.tween[6], &b(vec![(16, &places), (17, &mk), (18, b_outf), (19, la), (20, lb)]), gr, tg);
+                        }
+                        gpu::encode_plain(cmd, &gpu.tween[2], &b(vec![(17, &mk), (16, &ab)]), gr, tg);
+                        gpu::encode_plain(cmd, &gpu.tween[3], &b(vec![(16, &ab), (18, &qs), (11, &count), (12, seen)]), gr, tg);
+                }
+            };
+            encode(&cmd);
+            tween_again = Some(Box::new(encode));
             fr.pad6 = 1;
             tween_count = Some(count);
         }
@@ -3559,9 +2886,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         while quick {
             let (qp, qs, qi, ql, args, qv) = b_quick.get_or_insert_with(|| {
                 let n = (w * h) as usize;
-                (gpu.private_buffer(n * 96), gpu.private_buffer(n * 16), gpu.private_buffer(n * 4), gpu.private_buffer(n * 32), gpu.buffer(64), gpu.private_buffer(n * 16))
+                (gpu.private_buffer(n * 96), gpu.private_buffer(n * 16), gpu.private_buffer(n * 4), gpu.private_buffer(n * 40), gpu.buffer(80), gpu.private_buffer(n * 16))
             });
-            Gpu::write(args, &[0u32, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]);
+            Gpu::write(args, &[0u32, 1, 1, 0].repeat(5));
             let qb = gpu.buffer_from(&[quick_samples(&sps, sunt_order)]);
             let with = |more: &[(usize, &'_ Buf)]| {
                 let mut b = bound.buffers.clone();
@@ -3632,8 +2959,18 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 gpu::encode_indirect(cmds.last().unwrap(), &gpu.quick[5], &bd(with(&[(17, qp), (18, qs), (19, ql), (27, args), (29, &qb)])), args, 48);
             }
             split(&mut cmds);
-            gpu::encode_plain(cmds.last().unwrap(), &gpu.quick[1], &bd(with(&[(17, qp), (18, qs), (19, qi), (27, args), (24, ql), (29, qv)])), grid, tg);
+            // what rough mirrors show, over the pixels round each (`lr` is free until `lean_shade`)
+            if rough_mirrors {
+                gpu::encode_plain(cmds.last().unwrap(), &gpu.quick[8], &bd(with(&[(17, qp), (18, qs), (20, lr)])), grid, tg);
+                split(&mut cmds);
+            }
+            gpu::encode_plain(cmds.last().unwrap(), &gpu.quick[1], &bd(with(&[(17, qp), (18, qs), (19, qi), (27, args), (24, ql), (29, qv), (20, lr)])), grid, tg);
             if !debug("shade-map") {
+                // rough mirrors whose own and whose neighbours' rays do not settle what they show
+                if rough_mirrors {
+                    split(&mut cmds);
+                    gpu::encode_indirect(cmds.last().unwrap(), &gpu.quick[7], &bd(with(&[(17, qp), (18, qs), (19, ql), (27, args), (29, &qb)])), args, 64);
+                }
                 for (k, l) in [(4usize, 2usize), (6, 1), (3, 1), (2, 0)] {
                     split(&mut cmds);
                     if l == 0 && lean & 2 != 0 {
@@ -3705,27 +3042,43 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 let la: &[u32] = Gpu::read(la, 8);
                 let layers = Gpu::read::<u32>(args, 16)[15];
                 let most = |l: usize| (0..3).map(|r| c[8 + 16 * r + 4 * l + 3]).max().unwrap();
-                let lamp_rays = (c[59] + c[63]).saturating_sub(c[5]); // (more of them than fit)
+                let lamp_used = c[59] + c[63];
+                let lamp_rays = lamp_used.saturating_sub(c[5]); // (more of them than fit)
                 let suns = (0..3).map(|r| c[64 + 4 * r + 3]).max().unwrap();
-                let need = [most(0).max(suns), most(1), most(2), if lamp_rays > 0 { room[3] + lamp_rays } else { most(3) }, la[3].max(la[7]).max(2 * layers)];
+                let mut need = [most(0).max(suns), most(1), most(2), if lamp_rays > 0 { room[3] + lamp_rays } else { most(3) }, la[3].max(la[7]).max(2 * layers)];
+                if crate::book::level() > 0 {
+                    eprintln!("later {f}: bytes a pixel needed {:.0}, room {:.0}; per list {:?}", (need.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>() + need[0] as usize * 24) as f64 / (w * h) as f64,
+                        (room.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>() + room[0] as usize * 24) as f64 / (w * h) as f64, need.iter().map(|&n| (n as f32 / (w * h) as f32 * 100.0).round() / 100.0).collect::<Vec<_>>());
+                }
                 // (also when it is nearly full: the next picture would have to be drawn again)
                 let short = |share: f32| need.iter().zip(room).any(|(&n, &r)| n as f32 > share * r as f32);
                 if short(0.85) {
                     let again = short(1.0);
+                    // (surfaces that found no room left no rays, so these are not counted yet: room for one each, or the picture is drawn a third time)
+                    if need[1] > room[1] { need[3] = need[3].max(need[1]) }
                     if again { eprintln!("frame {f}: {need:?} mirror images, surfaces, uses, rays and samples left for later, room for {room:?}: drawn again") }
-                    let room = std::array::from_fn(|i| if need[i] as f32 > 0.85 * room[i] as f32 { need[i] + need[i] / 2 } else { room[i] });
+                    let room = std::array::from_fn(|i| if need[i] as f32 > 0.85 * room[i] as f32 { need[i] + (need[i] as f32 * env_f("REEVEE_LATER_MORE", 0.25)) as u32 } else { room[i] });
                     drop(b_later.take()); // (its memory first)
                     b_later = Some(later_room(&gpu, room));
                     if again {
                         // (`lean_look` adds up in b_mirs, which only `tween_seen` empties. Without this the second drawing went on from the first one's sums, and the pictures
                         // between took over a wrong share of mirror images)
+                        let c = gpu.queue.commandBuffer().unwrap();
                         if let Some(m) = b_mirs.as_ref() {
-                            let c = gpu.queue.commandBuffer().unwrap();
                             gpu::clear(&c, m);
-                            cmd = Some(c);
                         }
+                        if let Some(encode) = &tween_again {
+                            encode(&c);
+                        }
+                        cmd = Some(c);
                         continue;
                     }
+                }
+                // After the first two pictures: as much as three times, then twice what they needed. (More than that later: the picture is drawn again, as above)
+                if let Some(less) = later_seen.fit(need, lamp_used, b_later.as_ref().unwrap().2, w * h) {
+                    gpu.let_go(b_later.iter().map(|b| &b.1));
+                    drop(b_later.take());
+                    b_later = Some(later_room(&gpu, less));
                 }
             }
             if first > 0 {
@@ -3744,6 +3097,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             }
             break;
         }
+        drop(tween_again);
         if !quick && cmd.is_some() {
             let cmd = cmd.take().unwrap();
             gpu::encode(&cmd, &gpu.render, &bound, grid, tg);
@@ -3763,10 +3117,6 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         }
         if o.tween > 1 {
             // (all it may still be needed for lies in this group or begins the next one)
-            if !between.contains_key(&f) {
-                let last = finished.keys().copied().max();
-                finished.retain(|k, _| Some(*k) == last);
-            }
             let lin = o.exr.then(|| {
                 let to = gpu.private_buffer((w * h) as usize * 8);
                 let cmd = gpu.queue.commandBuffer().unwrap();
@@ -3776,6 +3126,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 to
             });
             finished.insert(f, (b_out8.clone(), seen.take(), keep.clone(), lin));
+            // Held only while a picture still to come takes from it (its `seen` and `keep` are 48 bytes a pixel)
+            let now = turn_of[&f];
+            finished.retain(|k, _| asked_last.get(k).is_some_and(|&t| t > now));
         }
         if let Some(pk) = &o.pick {
             let ids: &[f32] = Gpu::read(&b_outf, (w * h * 4) as usize);
@@ -3850,6 +3203,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         stats.frame_gpu_ms.push(gms);
         stats.frame_wall_ms.push(wall);
         let vis_note = if use_vis && o.timing { format!(" [visibility raster {:.1} ms + shading {:.1} ms]", vis_ms.last().unwrap(), gms - vis_ms.last().unwrap()) } else if use_vis { " [raster visibility]".to_string() } else { String::new() };
+        if crate::book::level() > 0 && stats.frame_gpu_ms.len() <= 2 {
+            mem(&format!("picture {}", stats.frame_gpu_ms.len()));
+        }
         println!("frame {f}: {wall:.1} ms wall, render {gms:.1} ms GPU ({:.2} ms/sample){vis_note}{quick_note}{tween_note}{}, {inst_count} instances", gms / ns as f64, if cache_ms_this > 0.0 { format!(", cache {cache_ms_this:.1} ms GPU{cache_note}") } else { String::new() });
     }
     mem("end");
@@ -3901,78 +3257,3 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     Ok(stats)
 }
 
-/// (--tween) Turned by more than 8 degrees (a fan): each of its faces has had other light in the frames before and after, both may be dark where this one shines
-fn turned(a: &M4, b: &M4) -> bool {
-    let (a, b) = (mat3_of(a), mat3_of(b));
-    a != b && (0..3).any(|c| a.col(c).normalize_or_zero().dot(b.col(c).normalize_or_zero()) < 0.99)
-}
-/// (--tween) The lamps of frame f lie between those of the two it would take from, within 2 % of an even change: nothing flashes, nothing is switched
-fn steady(sc: &crate::scene::Scene, fa: i32, f: i32, fb: i32) -> bool {
-    let track = |f: i32| sc.tracks.iter().find(|t| t.frame == f).unwrap();
-    let (a, v, b, t) = (track(fa), track(f), track(fb), (f - fa) as f64 / (fb - fa) as f64);
-    a.lights.len() == v.lights.len() && b.lights.len() == v.lights.len() && (0..v.lights.len()).all(|i| a.lights[i].0 == v.lights[i].0 && b.lights[i].0 == v.lights[i].0 && near(&a.lights[i].1, &v.lights[i].1, &b.lights[i].1, t))
-}
-fn near(a: &serde_json::Value, v: &serde_json::Value, b: &serde_json::Value, t: f64) -> bool {
-    use serde_json::Value;
-    match (a, v, b) {
-        (Value::Number(a), Value::Number(v), Value::Number(b)) => {
-            let (a, v, b) = (a.as_f64().unwrap_or(0.0), v.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
-            (a + (b - a) * t - v).abs() <= 0.02 * a.abs().max(b.abs()).max(v.abs()) + 1e-6
-        }
-        (Value::Array(a), Value::Array(v), Value::Array(b)) => a.len() == v.len() && b.len() == v.len() && (0..v.len()).all(|i| near(&a[i], &v[i], &b[i], t)),
-        (Value::Object(a), Value::Object(v), Value::Object(b)) => a.len() == v.len() && b.len() == v.len() && v.iter().all(|(k, v)| a.get(k).zip(b.get(k)).is_some_and(|(a, b)| near(a, v, b, t))),
-        _ => a == v && b == v,
-    }
-}
-/// the materials that do not change evenly between fa and fb
-fn uneven(sc: &crate::scene::Scene, fa: i32, f: i32, fb: i32) -> std::collections::HashSet<usize> {
-    let track = |f: i32| sc.tracks.iter().find(|t| t.frame == f).unwrap();
-    let (a, v, b, t) = (track(fa), track(f), track(fb), (f - fa) as f64 / (fb - fa) as f64);
-    let of = |x: &crate::scene::FrameTrack, m: usize| x.materials.iter().find(|y| y.0 == m).map(|y| y.1.clone()).unwrap_or(serde_json::Value::Null);
-    [a, v, b].iter().flat_map(|x| x.materials.iter().map(|y| y.0)).filter(|&m| {
-        let (a, v, b) = (of(a, m), of(v, m), of(b, m));
-        // (what a value inside a node graph does to the look is not known: any change of it counts)
-        let g = |x: &serde_json::Value| x.get("graph_set").cloned();
-        g(&a) != g(&v) || g(&b) != g(&v) || !near(&a, &v, &b, t)
-    }).collect()
-}
-/// the boxes (lowest, highest corner) of all that moves, comes, goes or changes its shape in these frames; more than 16: the last one holds the rest
-fn restless(sc: &crate::scene::Scene, frames: &[i32], state_of: &dyn Fn(&crate::scene::FrameTrack) -> Vec<crate::scene::ObjState>) -> Vec<[f32; 4]> {
-    let all: Vec<_> = sc.tracks.iter().filter(|t| frames.contains(&t.frame)).map(state_of).collect();
-    let mut out: Vec<[f32; 4]> = Vec::new();
-    let Some(first) = all.first() else { return out };
-    let looks = |t: &crate::scene::FrameTrack, m: usize| t.materials.iter().find(|x| x.0 == m).map(|x| x.1.clone());
-    let within: Vec<_> = sc.tracks.iter().filter(|t| frames.contains(&t.frame)).collect();
-    let mut changing: Vec<usize> = within.iter().flat_map(|t| t.materials.iter().map(|x| x.0)).collect();
-    changing.sort();
-    changing.dedup();
-    changing.retain(|&m| within.iter().any(|t| looks(t, m) != looks(within[0], m)));
-    for oi in 0..first.len() {
-        if !first[oi].mats.iter().flatten().any(|m| changing.contains(m)) && all.iter().all(|s| s[oi].matrix == first[oi].matrix && s[oi].mesh == first[oi].mesh && s[oi].visible == first[oi].visible && s[oi].mats == first[oi].mats) {
-            continue;
-        }
-        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        let mut known: std::collections::HashMap<usize, ([f32; 3], [f32; 3])> = Default::default();
-        for s in all.iter().map(|s| &s[oi]).filter(|s| s.visible) {
-            let Some(mi) = s.mesh else { continue };
-            let (a, b) = *known.entry(mi).or_insert_with(|| sc.meshes[mi].pos.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(a, b), p| (std::array::from_fn(|i| a[i].min(p[i])), std::array::from_fn(|i| b[i].max(p[i])))));
-            if a[0] > b[0] { continue }
-            for c in 0..8 {
-                let p = [if c & 1 == 0 { a[0] } else { b[0] }, if c & 2 == 0 { a[1] } else { b[1] }, if c & 4 == 0 { a[2] } else { b[2] }];
-                for i in 0..3 {
-                    let m = row(&s.matrix, i);
-                    let v = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
-                    lo[i] = lo[i].min(v - 0.05);
-                    hi[i] = hi[i].max(v + 0.05);
-                }
-            }
-        }
-        if lo[0] > hi[0] { continue }
-        if out.len() < 32 {
-            out.extend([[lo[0], lo[1], lo[2], 0.0], [hi[0], hi[1], hi[2], 0.0]]);
-        } else {
-            for i in 0..3 { out[30][i] = out[30][i].min(lo[i]); out[31][i] = out[31][i].max(hi[i]); }
-        }
-    }
-    out
-}

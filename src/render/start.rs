@@ -42,6 +42,7 @@ pub(super) struct Start {
     pub(super) b_tex: Buf,
     pub(super) b_dfg: Buf,
     pub(super) n_attr: usize,
+    pub(super) attr_span: Vec<Option<(f32, f32)>>,
     pub(super) attr_tab: Vec<[u32; 2]>,
     pub(super) b_adat: Buf,
     pub(super) b_atab: Buf,
@@ -354,6 +355,14 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
     };
     let (b_adat, b_atab) = (gpu.buffer_from(&attr_dat), gpu.buffer_from(&attr_tab));
     let n_attr = attr_dat.len();
+    // Between which values each attribute lies in the whole scene (with the 0 of the meshes that do not have it); a UV map: not looked at
+    let attr_span: Vec<Option<(f32, f32)>> = (0..acols.len()).map(|c| {
+        attr_tab.chunks_exact(acols.len()).zip(&sc.meshes).try_fold((0f32, 0f32), |s, (row, m)| match row[c] {
+            [_, 0] => Some(s),
+            [_, 9] => None,
+            [at, n] => attr_dat[at as usize..at as usize + m.pos.len() * n as usize].iter().try_fold(s, |s, &x| x.is_finite().then(|| (s.0.min(x), s.1.max(x)))),
+        })
+    }).collect();
     drop(attr_dat);
     sc.meshes.iter_mut().for_each(|m| m.attrs = vec![]);
     let base_params: Vec<[f32; 4]> = graphs.as_ref().map(|g| g.params.clone()).unwrap_or(vec![[0.0; 4]]);
@@ -494,5 +503,5 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
             _ => 0,
         };
     }
-    Ok(Start { t0, sc, w, h, ns, graphs, acols, fixed, bend, gpu, nv, ni, tmat, gm, ntris, default_mat, base_mats, mats, texs, dummy, tex_ids, sky_hash, sky_tex, skyl_tex, lut_tex, lut_n, shaper, b_pos, b_nrm, b_uv, b_idx, b_mat, b_tex, b_dfg, n_attr, attr_tab, b_adat, b_atab, base_params, b_par, b_par_cache, load_ms, upload_ms, blas_plan, sun_i, sun_irr, sun_dir, sun_tan, flags, mat_keys, dims, shines, own_light, nslots, group, light_ids, ambient, haze, haze_dist })
+    Ok(Start { t0, sc, w, h, ns, graphs, acols, fixed, bend, gpu, nv, ni, tmat, gm, ntris, default_mat, base_mats, mats, texs, dummy, tex_ids, sky_hash, sky_tex, skyl_tex, lut_tex, lut_n, shaper, b_pos, b_nrm, b_uv, b_idx, b_mat, b_tex, b_dfg, n_attr, attr_tab, attr_span, b_adat, b_atab, base_params, b_par, b_par_cache, load_ms, upload_ms, blas_plan, sun_i, sun_irr, sun_dir, sun_tan, flags, mat_keys, dims, shines, own_light, nslots, group, light_ids, ambient, haze, haze_dist })
 }

@@ -9,6 +9,7 @@ pub struct Gpu {
     pub cache: Later<Pso>,
     pub cache_old: Later<Pso>,
     pub cache_own: Later<Pso>,
+    pub cache_glow: Later<Pso>,
     pub combine: Later<Pso>,
     pub add: Later<Pso>,
     pub fill: Later<Pso>,
@@ -147,6 +148,7 @@ impl Gpu {
         let render = mk("render");
         let cache = mk("cache_pass");
         let cache_own = mk("cache_pass_own"); // (for lamps with a buffer of their own)
+        let cache_glow = mk("cache_pass_glow"); // (where glowing things light the scene: known only at the first look for them)
         let cache_old = mk("cache_pass_old"); // (compiled only when it is asked for)
         let combine = mk("cache_combine");
         let add = mk("cache_add");
@@ -212,7 +214,7 @@ impl Gpu {
                 }
             });
         }
-        Ok(Gpu { device, queue, render, cache, cache_old, cache_own, combine, add, fill, refp, copy, mix, lamps, touch, place, mark, reach, need, quick, lean, late, tween, vis_pso, vis_ds, one_draw: Default::default(), jobs: all })
+        Ok(Gpu { device, queue, render, cache, cache_old, cache_own, cache_glow, combine, add, fill, refp, copy, mix, lamps, touch, place, mark, reach, need, quick, lean, late, tween, vis_pso, vis_ds, one_draw: Default::default(), jobs: all })
     }
 
     /// Waits for all pipelines of a normal run (--hold).

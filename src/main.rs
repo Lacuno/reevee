@@ -55,7 +55,7 @@ const USAGE: &str = "usage:
 
 const RENDER_VALUES: &[&str] = &["--scene", "--out", "--frames", "--samples", "--res", "--cache-rays", "--cache-rays2", "--bounces", "--texel", "--cache-budget", "--subject-max", "--hide", "--cache-attach", "--cache-every", "--shade-tol", "--ahead", "--cache-dir", "--cache-dir-gb", "--spec-trace", "--filter-width", "--debug", "--pick", "--ref-probe", "--ref-bounces", "--profile", "--ablate", "--lean-tol", "--tween", "--lamp-groups"];
 const RENDER_FLAGS: &[&str] = &["--exr", "--light-threshold", "--rays", "--timing", "--no-cache", "--cache-full", "--shade-all", "--no-lean", "--raw", "--show-cache", "--no-graphs", "--profile-counts", "--lean", "--hold", "--no-jpeg"];
-const DEBUG_WORDS: &[&str] = &["primary", "traversal", "noshadow", "nosun", "norefl", "sun16", "sunref", "lamps-all", "nolamps", "no-tiebreak", "tie-old", "tie-all", "tie-keep", "tie-movers", "no-place", "no-close", "no-coarse", "no-need", "no-hot", "no-slots", "no-split", "vtx-mean", "cache-sunray", "shadow-twostep", "id", "shade-map", "lamp-rays", "none", "no-bend", "lean-1", "lean-2", "lean-4", "lean-8", "lean-16", "lean-32", "lean-map"];
+const DEBUG_WORDS: &[&str] = &["primary", "traversal", "noshadow", "nosun", "norefl", "sun16", "sunref", "lamps-all", "nolamps", "no-tiebreak", "tie-old", "tie-all", "tie-keep", "tie-movers", "no-place", "no-close", "no-coarse", "no-need", "no-hot", "no-idle", "no-slots", "no-split", "vtx-mean", "cache-sunray", "shadow-twostep", "id", "shade-map", "lamp-rays", "none", "no-bend", "lean-1", "lean-2", "lean-4", "lean-8", "lean-16", "lean-32", "lean-map"];
 
 /// Every argument of `render` is known, given once, and has its value.
 fn check_args(a: &[String]) -> Result<(), String> {

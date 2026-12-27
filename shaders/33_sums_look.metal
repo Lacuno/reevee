@@ -34,23 +34,25 @@ kernel void layers_sum(uint i [[thread_position_in_grid]], constant Frame& F [[b
                        device const uint4* lr [[buffer(18)]], device QPix* qp [[buffer(20)]], device uint4* qs [[buffer(21)]], device half4* mirs [[buffer(22)]]) {
     if (i >= args[15]) return;
     Later q = later_of(ln, ld, round); if (2u * i + 1u >= q.heads) return;
-    float3 L[4], un[4], su = 0.0f, st = 0.0f, lu = 0.0f, lt = 0.0f; bool even = true;
-    for (uint k = 0; k < 4u; ++k) { uint4 v = lr[4u * i + k]; L[k] = as_type<float3>(v.xyz); un[k] = 0.0f; even = even && v.w == lr[4u * i].w; }
+    bool first = false; float3 own4[4]; float3 L[4], un[4], su = 0.0f, st = 0.0f, lu = 0.0f, lt = 0.0f; bool even = true;
+    for (uint k = 0; k < 4u; ++k) { uint4 v = lr[4u * i + k]; L[k] = as_type<float3>(v.xyz); un[k] = own4[k] = 0.0f; even = even && v.w == lr[4u * i].w; }
     float3 all4 = 0.0f;      // (--tween: what of it is mirror images)
     for (uint h = 0; h < 2u; ++h) {
         uint2 at = q.head[2u * i + h];
         for (uint u = at.y; u != 0xffffffffu; u = q.use[u].next) { device const LMir& m = q.mir[q.use[u].at >> 1]; float3 im = float3(q.use[u].w) * ((q.use[u].at & 1u) ? float3(m.d) : float3(m.o)); L[q.use[u].who] += im; if (F.pad6) all4 += im; }
         for (uint n = at.x; n != 0xffffffffu; n = q.surf[n].next) {
-            device const LSurf& s = q.surf[n]; uint k = s.who & 3u; bool apart = (s.who >> 2) & 1u; float3 sun = 0.0f, lamps = 0.0f;
+            device const LSurf& s = q.surf[n]; uint k = s.who & 3u; bool apart = (s.who >> 2) & 1u; first = first || (apart && ((s.who >> 3) & 1u)); float3 sun = 0.0f, lamps = 0.0f;
             for (uint r = s.seen; r != 0xffffffffu; r = q.ray[r].next) if (q.ray[r].li == 31u) sun += float3(q.ray[r].c); else lamps += float3(q.ray[r].c);
             L[k] += float3(s.N);
-            if (apart) { if (s.ask >> 31) { su += float3(s.sun); st += sun; un[k] += float3(s.sun); } lu += float3(s.kd); lt += lamps; un[k] += float3(s.kd); } else L[k] += sun + lamps;
+            if (apart) { if (s.ask >> 31) { su += float3(s.sun); st += sun; un[k] += float3(s.sun); } lu += float3(s.kd); lt += lamps; un[k] += float3(s.kd); own4[k] += sun + lamps; } else L[k] += sun + lamps;
         }
     }
     float3 sum = 0.0f, lo = 1e9f, hi = -1e9f;
     for (uint k = 0; k < 4u; ++k) { if (!finite(L[k])) L[k] = 0.0f; sum += L[k]; lo = min(lo, L[k] + un[k]); hi = max(hi, L[k] + un[k]); }
+    uint r_own = 0u;
+    if (first) { float3 a = 1e9f, b = -1e9f; for (uint k = 0; k < 4u; ++k) { a = min(a, L[k] + own4[k]); b = max(b, L[k] + own4[k]); } a = view_transform(F, lut, b) - view_transform(F, lut, a); r_own = uint(255.0f * max3(a.x, a.y, a.z)); }
     if (F.pad6) mirs[ql[3u * F.width * F.height + i].x] = half4(half3(finite(all4) ? min(all4 * 0.25f, 6e4f) : float3(0.0f)), 1.0h);
-    layer_store(ql[3u * F.width * F.height + i].x, F, lut, sum * 0.25f, su * 0.25f, st * 0.25f, lu * 0.25f, lt * 0.25f, lo, hi, lr[4u * i].w, even, qp, qs);
+    layer_store(ql[3u * F.width * F.height + i].x, F, lut, sum * 0.25f, su * 0.25f, st * 0.25f, lu * 0.25f, lt * 0.25f, lo, hi, lr[4u * i].w, even, qp, qs, first, r_own);
 }
 // What the even pixels round an edge pixel show of the same face, from the darkest to the brightest: two to four picked samples that all lie in a shadow agree and say
 // nothing of the lit ones beside them. inst = ~0: of any face (no pixel shows this one: a speck darker or brighter than all round it is suspect). 0: no such pixel, 2: a pane.
@@ -84,12 +86,13 @@ void l_look(uint i, constant Frame& F, device uchar4* out8, device float4* outf,
     if (p.info & 1u) {
         float3 own; bool sharp = l_sharp(gid, F, lut, qp, qs, own); acc = sharp ? own : l_sun(gid, F, qp, qs);
         if (LAST) { // (all 16 anew at a sharp shadow edge: the first four look at other parts of the lamps in each pixel of a 2 x 2 block, which would show as dots)
-            uint n = have == 0xffffu ? 0u : (lean(F) & 4u) ? qs[pi].w : 4u; float3 s = float(n) * acc; if (F.pad6) Y = float(n) * dot(float3(mirs[pi].rgb), float3(1.0f / 3.0f)); for (uint m = have; m; m &= m - 1u) { half4 v = lr[i * 16u + ctz(m)]; s += float3(v.rgb); Y += float(v.w); n++; } acc = s / float(n); Y /= float(n); }
+            uint n = have == 0xffffu ? 0u : (lean(F) & 4u) ? qs[pi].w & 255u : 4u; float3 s = float(n) * acc; if (F.pad6) Y = float(n) * dot(float3(mirs[pi].rgb), float3(1.0f / 3.0f)); for (uint m = have; m; m &= m - 1u) { half4 v = lr[i * 16u + ctz(m)]; s += float3(v.rgb); Y += float(v.w); n++; } acc = s / float(n); Y /= float(n); }
         else {
-            float r = float(qs[pi].z); float3 vown = view_transform(F, lut, own);        // its four samples' own range; and the steps to the pixels round it (an edge between the four samples)
+            bool alone = Q_FIRST(qs[pi]) && !ql[i].y && l_alone(gid, F, qp, qs);      // (its own shadows count, its neighbours' do not)
+            float r = float(alone ? max(qs[pi].z & 0xffffu, qs[pi].z >> 16) : qs[pi].z & 0xffffu); float3 vown = view_transform(F, lut, own);        // its four samples' own range; and the steps to the pixels round it (an edge between the four samples)
             for (int y = max(int(gid.y) - 1, 0); y <= min(int(gid.y) + 1, int(F.height) - 1); ++y) for (int x = max(int(gid.x) - 1, 0); x <= min(int(gid.x) + 1, int(F.width) - 1); ++x) {
                 uint k = uint(y) * F.width + uint(x); if (!(qs[k].x & Q_LAYER)) continue;
-                float3 dl = abs(qp[k].b.rgb - qp[pi].b.rgb); if (qs[k].y != qs[pi].y && (lean(F) & 4u)) { device const half4* c = qp[k].c; dl = abs(view_transform(F, lut, qp[k].a.rgb + float3(c[1].rgb) + float3(c[0].w, c[1].w, c[2].w)) - vown); }      // (another thing: with the shadows it has)
+                float3 dl = abs(qp[k].b.rgb - qp[pi].b.rgb); if ((alone || qs[k].y != qs[pi].y) && (lean(F) & 4u)) { device const half4* c = qp[k].c; dl = abs(view_transform(F, lut, qp[k].a.rgb + float3(c[1].rgb) + float3(c[0].w, c[1].w, c[2].w)) - vown); }      // (another thing: with the shadows it has)
                 r = max(r, (qs[k].y == qs[pi].y ? 0.5f : 1.0f) * 255.0f * max3(dl.x, dl.y, dl.z));
             }
             if (sharp) more = 0xffffu; else if (r > float(W.w)) more = 0xffffu & ~four; else if (r > float(W.z)) more = l_pick(0xffffu & ~four, 4u, 0u);
@@ -100,11 +103,14 @@ void l_look(uint i, constant Frame& F, device uchar4* out8, device float4* outf,
         uint got = m & have, n = popcount(m), g = popcount(got);
         float3 lo = 1e9f, hi = 0.0f, s = 0.0f; float ys = 0.0f;
         for (uint q = got; q; q &= q - 1u) { half4 v = lr[i * 16u + ctz(q)]; ys += float(v.w) + yM; float3 c = float3(v.rgb) + M; lo = min(lo, c); hi = max(hi, c); s += c; }
+        bool known = p.info & 4u;
+        if (known) { float3 c = qp[pi].a.rgb + q_lamps(qp[pi]) + qp[pi].b.rgb * (float(ql[i].y - 1u) / 65535.0f); lo = min(lo, c); hi = max(hi, c); s += 4.0f * c; g += 4u; ys *= float(g) / float(g - 4u); }
         acc += s * (float(n) / float(g)); Y += ys * (float(n) / float(g));
         if (LAST || g == n) continue;
         float3 dl = view_transform(F, lut, hi) - view_transform(F, lut, lo);
         float r = 255.0f * max3(dl.x, dl.y, dl.z) * float(n) / 16.0f;
         uint2 id = vis.read(gid, l).xy;
+        if (known) { if (r > 12.0f) more |= m & ~got & ~four; continue; }
         if (r <= all16 && id.x != 0xffffffffu) {      // the mean against the pixels beside it (a pattern too: four picks that all hit a thin line gave the whole pixel its colour, cut bricks sparkled)
             float3 a, b, Ng; vis_geom(S, id, SP[l].cam_pos.xyz, q_ray(F, SP[l], gid), Ng); s /= float(g);
             uint f = l_face(gid, F, id.x, q_key(Ng), qp, qs, qi, a, b, 2);      // (5 x 5 at once: the one dark pixel of a fence slat vouched for dark picks beside the shadow's edge)
@@ -113,7 +119,7 @@ void l_look(uint i, constant Frame& F, device uchar4* out8, device float4* outf,
             if (f) { dl = abs(view_transform(F, lut, s) - view_transform(F, lut, clamp(s, a, b))); if (255.0f * max3(dl.x, dl.y, dl.z) * float(n) / 16.0f > some * 0.5f) r = 1e9f; }
             else if (n < 16u) r = 1e9f;      // (a face that fills the pixel is no edge: a floor whose pixels are all shaded here has nobody to ask. slivers under 4 samples too, they were compared with any face round them: dark specks on a fence, a wire in dashes)
         }
-        if (r > ((p.info & 2u) ? 2.0f : all16)) more |= m & ~got; else if (r > some) more |= l_pick(m & ~got, 4u, 0u);
+        if (r > ((p.info & 2u) ? 6.0f : all16)) more |= m & ~got; else if (r > some) more |= l_pick(m & ~got, 4u, 0u);
     }
     if (!LAST && more) {
         for (uint m = more; m; m &= m - 1u) le[atomic_load_explicit(&la[3], memory_order_relaxed) + l_append(la, 1u)] = i << 4 | ctz(m);

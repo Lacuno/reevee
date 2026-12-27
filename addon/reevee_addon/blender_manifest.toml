@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "reevee"
-version = "0.1.1"
+version = "0.1.2"
 name = "Reevee Render Engine"
 tagline = "Fast ray-traced animation rendering on Macs with Apple chips"
 maintainer = "Christoph Weiler"

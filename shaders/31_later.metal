@@ -57,8 +57,8 @@ kernel void late_ask(uint i [[thread_position_in_grid]], constant Frame& F [[buf
 kernel void late_trace(uint i [[thread_position_in_grid]], SCENE_ARGS, LATER_ARGS) {
     Later q = later_of(ln, ld, round); if (i >= later_count(q, LATE_RAY)) return;
     SCENE;
-    uint li = q.ray[i].li; device const LSurf& s = q.surf[q.ray[i].surf]; constant SampleP& sp = SP[s.who >> 4];
-    float3 P = s.P, o = P + float3(s.Ng) * (1e-4f + 2e-6f * length(P)), to = sp.sun.xyz; float dist = INFINITY;
+    uint li = q.ray[i].li; device const LSurf& s = q.surf[q.ray[i].surf]; constant SampleP& sp = SP[(s.who >> 4) & 15u];
+    float3 P = s.P, o = P + float3(s.Ng) * (1e-4f + 2e-6f * length(P)), to = (s.who >> 2) & 1u ? sp.sun16[s.who >> 8].xyz : sp.sun.xyz; float dist = INFINITY;
     if (li < 31u) { light_target(lights[li], P, sp.lsmp.xy, to); to -= o; dist = max(length(to), 1e-6f); to /= dist; dist *= 0.9999f; }
     float3 T = transmittance(as, S, o, to, dist, M_SH_OPAQUE, M_SH_TRANSP);
     q.ray[i].c = half3(float3(q.ray[i].c) * T);

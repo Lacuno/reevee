@@ -122,6 +122,7 @@ pub(crate) struct SampleP {
     pub(crate) cam_z: [f32; 4], // the camera's view direction
     pub(crate) sunt: [f32; 4],  // the penumbra test's sun direction
     pub(crate) sun4: [[f32; 4]; 4], // the penumbra estimate's (4 x nsamples in all)
+    pub(crate) sun16: [[f32; 4]; 16], // a wide penumbra's: 64 for each 4 x 4 block of pixels, others in each of four blocks
 }
 /// A light for the kernels (see GLight in the shaders).
 #[repr(C)]
@@ -138,6 +139,8 @@ pub(crate) struct GLight {
 pub(crate) const HOT_MAX: usize = 4096;
 /// ... and so many are used.
 pub(crate) const HOT_N: usize = 1024;
+/// How many of them a seen point sends a ray to where glowing things light the scene.
+pub(crate) const GLOW_RAYS: usize = 128;
 /// Room for so many cells in the table of their densities.
 pub(crate) const HOT_TABLE: usize = 1 << 20;
 pub(crate) const ROUNDS: [u32; 3] = [0, 1, 2];

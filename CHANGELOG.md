@@ -1,5 +1,25 @@
 # Changes
 
+## 0.1.2
+
+**Better pictures**
+- Soft shadows of the sun on brick, plaster and other surfaces that Reevee treats as possibly see-through were grainy or showed fine stripes. Wide soft shadows
+  are now smooth. In two test pictures the mean difference from a picture with 64 samples fell from 1.6 to 0.6 and from 1.1 to 0.7 levels of 255.
+
+**Faster**
+- Sunlit walls of brick with detailed materials: in three shots of a house film, 2560x1440, 16 samples, on an M3 Max, eight pictures each,
+  the graphics chip needed 607 ms a picture instead of 799 without this change, 133 instead of 207, and 145 instead of 281.
+- Of five other test scenes, two were about 15 % faster than with 0.1.1, three within 1 % of it. Six shots of older films with `--tween 16`: from 8 % faster to 2 % slower.
+  (One run each; the times of 0.1.1 were measured the day before.)
+- Shots in which things glow and other things move: the stored light is no longer computed anew for every step. How much that saves depends on the shot. With a test build of
+  this change, one shot of 85 pictures took 41 s instead of 293, and one of 196 pictures 315 s instead of 1,023. It does not change the time of the two shots without changing glow that we checked.
+- If the materials of a shot have a changing value that cannot be seen (a pattern whose strength is 0), the stored light is kept.
+
+**Known**
+- In the middle of a wide soft shadow on brick a faint band of grain can remain. It is weaker than the grain of 0.1.1.
+- A shadow that is thin and faint can come out a little weaker on brick than with many samples.
+- A shot with changing glow can need more memory: up to about 1.7 GB more in the one shot where we compared it.
+
 ## 0.1.1
 
 **Mended**

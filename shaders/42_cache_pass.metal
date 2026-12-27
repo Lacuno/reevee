@@ -38,7 +38,9 @@ inline float hit_t(instance_acceleration_structure as, float3 o, float3 d, float
 // The light of a lamp whose strength alone changes, at strength 1: pass 1's comes first in its buffer, then what the later passes add, in turns (cache_add puts it to the first)
 #define SL_AT(pass) (((pass) < 2u ? 0u : 1u + ((pass) & 1u)) * F.nslots * F.npoints)
 // (OWN: a pipeline of its own for shots with such lamps. The other's code stays as it was to the letter, or the last digits move)
-template <bool NEW, bool OWN> kernel void cache_pass(uint gid [[thread_position_in_grid]],
+// GLOW (a pipeline of its own too): where glowing things are what lights a scene, each seen point sent a ray to all 1024 places on them, nine tenths of all rays, most of them to places too far
+// or too flat to matter. There a point weighs all places first, by what each would give if nothing stood between (no ray), and sends F.split >> 16 rays, spread evenly over that sum.
+template <bool NEW, bool OWN, bool GLOW> kernel void cache_pass(uint gid [[thread_position_in_grid]],
                        instance_acceleration_structure as [[buffer(0)]],
                        device const packed_float3* pos [[buffer(1)]], device const packed_float3* nrm [[buffer(2)]],
                        device const float2* uv [[buffer(3)]], device const uint* idx [[buffer(4)]], device const ushort* tmat [[buffer(5)]],
@@ -215,12 +217,38 @@ template <bool NEW, bool OWN> kernel void cache_pass(uint gid [[thread_position_
     // After the rays spread over the half space, one to each place on a small bright surface (`find_hot` in render.rs). It counts only where it meets that surface. What either way
     // may meet counts by how densely each samples that direction (the balance heuristic): near by the spread rays find it, far away its places do
     // (in the later bounces too, every HOT_LATER-th of them, as they have fewer other rays: a shade's inside passes light on to itself, and that was found by chance again)
-    uint later = delta ? HOT_LATER : 1u, nhot = NEW && seen ? (F.hot & 0xffffu) / later : 0u;
-    if (delta && nhot > 0u) K *= 8u;       // (what is bright by then is not only what was at first; such scenes are small, and it costs a tenth of their light)
+    uint later = delta ? (GLOW ? 4u : 1u) * HOT_LATER : 1u, nhot = NEW && seen ? (F.hot & 0xffffu) / later : 0u;
+    if (delta && nhot > 0u) K *= GLOW ? 4u : 8u;       // (what is bright by then is not only what was at first; such scenes are small, and it costs a tenth of their light)
     device const uint* hot = (device const uint*)(lights + (F.hot >> 16) + HOT_MAX);
-    for (uint n = part, end = (K + SPOTS - 1u) & ~(SPOTS - 1u); n < (gather ? 0u : end + nhot); n += parts) {
+    // (GLOW: the places' sum, how many give anything; then the one it stands at, what those before it gave, and what it gives. Threads that share a point all walk the same way and take
+    // turns, so a point gets the same rays whether it is computed among millions or among a few: a local update compares the two)
+    const float3 o_mid = o;    // (`o` moves on through the cell from ray to ray)
+    uint mine = 0u, at_k = 0u, turn = 0u; float all_w = 0.0f, upto = 0.0f, now_w = 0.0f, step_w = 0.0f;
+    #define PLACE_W(k, out) { GLight l_ = lights[(F.hot >> 16) + (k) * later]; float3 d_ = l_.c.xyz - o_mid; float dd = max(dot(d_, d_), 1e-6f), id = rsqrt(dd); \
+        float nd_ = dot(d_, N) * id, c_ = abs(dot(d_, l_.u.xyz)) * id; \
+        float nr_ = float(K) * nd_ / PI, q_ = l_.c.w / float(later); \
+        out = nd_ > 0.0f && c_ >= 1e-4f && dot(d_, Ng) > 0.0f ? q_ * nr_ / (nr_ + q_ * dd / c_) : 0.0f; }
+    bool pick = false; uint naim = nhot;
+    if (GLOW && nhot > 0u && !gather) {
+        uint m = max((F.split >> 16) / (delta ? HOT_LATER : 1u), 16u);
+        for (uint k = 0u; k < nhot; ++k) { float w_; PLACE_W(k, w_) all_w += w_; mine += w_ > 0.0f ? 1u : 0u; }
+        if (mine > m) { pick = true; naim = m * parts; step_w = all_w / float(m); PLACE_W(at_k, now_w) }
+        else if (mine == 0u) naim = 0u;
+    }
+    for (uint n = part, end = (K + SPOTS - 1u) & ~(SPOTS - 1u); n < (gather ? 0u : end + naim); n += parts) {
         bool aim = n >= end;
         uint k = aim ? n - end : ray_of(n);
+        float times = 1.0f;
+        if (GLOW && aim && pick) {
+            float t_ = (float((n - end) / parts) + 0.5f) * step_w;
+            while (upto + now_w <= t_ && at_k + 1u < nhot) { upto += now_w; ++at_k; PLACE_W(at_k, now_w) }
+            if (now_w <= 0.0f) continue;
+            k = at_k; times = 0.0f;
+            for (; n < end + naim && (float((n - end) / parts) + 0.5f) * step_w < upto + now_w; n += parts) times += 1.0f;   // (those that fall on the same place: one ray)
+            n -= times > 0.0f ? parts : 0u;
+            times = max(times, 1.0f) * step_w / now_w;
+            if (turn++ % parts != part) continue;
+        }
         if (!aim && k >= K) continue;
         if (cs.on) o = cell_spot(as, cs, k) + Ng * eps;
         float3 d; float to = 0.0f, wa = 1.0f;
@@ -230,7 +258,7 @@ template <bool NEW, bool OWN> kernel void cache_pass(uint gid [[thread_position_
             float NoD = dot(d, N), c = abs(dot(d, l.u.xyz));
             if (NoD <= 0.0f || c < 1e-4f || to < 1e-3f) continue;
             float nr = float(K) * NoD / PI;
-            wa = nr / (nr + l.c.w * to * to / c);
+            wa = nr / (nr + l.c.w * to * to / c) * (GLOW ? times : 1.0f);
         } else d = cache_dir(k, K, t, b, N);
         if (dot(d, Ng) <= 0.0f) continue;
         float2 lu = float2(fract(float(k) * 0.6180339887f + 0.31f), radical_inverse(k + 7u));
@@ -338,8 +366,9 @@ template <bool NEW, bool OWN> kernel void cache_pass(uint gid [[thread_position_
     }
 }
 // cache_pass_old (--debug no-coarse): without the code for coarse points, which alone moves the last digits (0.07 % of the pixels, by up to 5 levels)
-template [[host_name("cache_pass")]] kernel decltype(cache_pass<true, false>) cache_pass<true, false>;
-template [[host_name("cache_pass_own")]] kernel decltype(cache_pass<true, true>) cache_pass<true, true>;
-template [[host_name("cache_pass_old")]] kernel decltype(cache_pass<false, false>) cache_pass<false, false>;
+template [[host_name("cache_pass")]] kernel decltype(cache_pass<true, false, false>) cache_pass<true, false, false>;
+template [[host_name("cache_pass_own")]] kernel decltype(cache_pass<true, true, false>) cache_pass<true, true, false>;
+template [[host_name("cache_pass_old")]] kernel decltype(cache_pass<false, false, false>) cache_pass<false, false, false>;
+template [[host_name("cache_pass_glow")]] kernel decltype(cache_pass<true, false, true>) cache_pass<true, false, true>;
 
 #endif

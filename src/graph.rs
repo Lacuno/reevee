@@ -204,6 +204,69 @@ impl Compiled {
         of(&p.out[11], &moves) && p.out.iter().enumerate().all(|(k, a)| k == 11 || !of(a, &moves))
     }
 
+    /// Whether a track's value `key` changes nothing in the stored light at the values `params` holds: whatever it is, some factor on its way is 0 (a pattern that runs along a pipe,
+    /// weighted by a warmth that is 0) or a limit cuts it off. Worked out with the span each step's result can have; `attrs`: that of `ZnCtx.attr[i]` over the whole scene, where known.
+    /// (What it does not know counts as "may change".)
+    pub fn idle_now(&self, m: usize, key: &str, params: &[[f32; 4]], attrs: &[Option<(f32, f32)>]) -> bool {
+        type S = Option<(f64, f64)>; // (of x, y and z together; None: not known)
+        let (p, mt) = (&self.progs[m], &self.materials[m]);
+        let of = |a: &Arg, regs: &[(bool, S)]| -> (bool, S) {
+            match a {
+                Arg::Reg(i, _) => regs[*i],
+                Arg::Const { key: Some(k), .. } if k == key => (true, None),
+                Arg::Const { v, ty, key: k } => {
+                    let v = k.as_ref().and_then(|k| mt.slots.get(k)).map_or(*v, |s| params[s[0] as usize]);
+                    let v = &v[..if *ty == Ty::F { 1 } else { 3 }];
+                    let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x as f64), b.max(x as f64)));
+                    (false, v.iter().all(|x| x.is_finite()).then_some((lo, hi)))
+                }
+            }
+        };
+        let is = |s: S, x: f64| s == Some((x, x));
+        let mut regs: Vec<(bool, S)> = Vec::with_capacity(p.code.len());
+        for c in &p.code {
+            let a: Vec<(bool, S)> = c.args.iter().map(|a| of(a, &regs)).collect();
+            let sub = c.sub.is_some_and(|k| p.subs[k].constants().iter().any(|a| matches!(a, Arg::Const { key: Some(k), .. } if k == key)));
+            let any = sub || a.iter().any(|x| x.0);
+            let two = |f: &dyn Fn((f64, f64), (f64, f64)) -> (f64, f64)| -> S { Some(f(a[0].1?, a[1].1?)) };
+            let mul = |x: (f64, f64), y: (f64, f64)| { let v = [x.0 * y.0, x.0 * y.1, x.1 * y.0, x.1 * y.1]; (v.iter().copied().fold(f64::MAX, f64::min), v.iter().copied().fold(f64::MIN, f64::max)) };
+            regs.push(match &c.f[..] {
+                // (the light passes know no bumps: `only_bumps`)
+                "zn_bump" => a[2],
+                "zn_normal_map" => (false, None),
+                "zn_mul" | "zn_vmul" | "zn_vscale" if is(a[0].1, 0.0) && !a[0].0 || is(a[1].1, 0.0) && !a[1].0 => (false, Some((0.0, 0.0))),
+                "zn_mul" | "zn_vmul" | "zn_vscale" => (any, two(&mul)),
+                "zn_muladd" if is(a[0].1, 0.0) && !a[0].0 || is(a[1].1, 0.0) && !a[1].0 => a[2],
+                "zn_muladd" => (any, two(&mul).zip(a[2].1).map(|(x, y)| (x.0 + y.0, x.1 + y.1))),
+                "zn_add" | "zn_vadd" => (any, two(&|x, y| (x.0 + y.0, x.1 + y.1))),
+                "zn_sub" | "zn_vsub" => (any, two(&|x, y| (x.0 - y.1, x.1 - y.0))),
+                "zn_sin" | "zn_cos" => (any, Some((-1.0, 1.0))),
+                "zn_clamp01" => match a[0].1 {
+                    Some((_, hi)) if hi <= 0.0 => (false, Some((0.0, 0.0))),
+                    Some((lo, _)) if lo >= 1.0 => (false, Some((1.0, 1.0))),
+                    s => (any, Some(s.map_or((0.0, 1.0), |(lo, hi)| (lo.max(0.0), hi.min(1.0))))),
+                },
+                "zn_max" | "zn_min" => {
+                    let up = c.f == "zn_max";
+                    match (a[0].1, a[1].1) {
+                        (Some(x), Some(y)) if if up { x.0 >= y.1 } else { x.1 <= y.0 } => a[0],
+                        (Some(x), Some(y)) if if up { y.0 >= x.1 } else { y.1 <= x.0 } => a[1],
+                        _ => (any, two(&|x, y| if up { (x.0.max(y.0), x.1.max(y.1)) } else { (x.0.min(y.0), x.1.min(y.1)) })),
+                    }
+                }
+                // (the plain blends too: `simplify`)
+                f if f.starts_with("zn_mix") && is(a[0].1, 0.0) && !a[0].0 => a[1],
+                "zn_mix" | "zn_mix_vector" | "zn_mix_float" if is(a[0].1, 1.0) && !a[0].0 => a[2],
+                "zn_f2v" | "zn_f2c" | "zn_c2v" | "zn_v2c" => a[0],
+                // (a mean: a hair of room for the rounding, but none about 0)
+                "zn_attr_fac" => a[0],
+                f if f.starts_with("zn_attr") => (false, f[7..].parse::<usize>().ok().and_then(|i| *attrs.get(i)?).map(|(a, b)| (a as f64, b as f64))),
+                _ => (any, None),
+            });
+        }
+        p.out.iter().all(|a| !of(a, &regs).0)
+    }
+
     /// One entry of a frame's `graph_set`: the parameters it changes and their value.
     pub fn resolve(&self, material: usize, key: &str, value: &Value) -> Result<Vec<(usize, [f32; 4])>, String> {
         let m = self.materials.get(material).ok_or(format!("graph_set names material {material} of {}", self.materials.len()))?;

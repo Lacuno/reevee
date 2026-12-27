@@ -52,7 +52,7 @@ struct Frame {
 };
 // sunt: a direction of the penumbra test (on the sun's rim); sun4: 4 directions of the 64 (16
 // samples) that estimate a penumbra
-struct SampleP { float4 cam_pos, cam_fwd, cam_x, cam_y, jit, sun, lsmp, lens, cam_z, sunt, sun4[4]; };
+struct SampleP { float4 cam_pos, cam_fwd, cam_x, cam_y, jit, sun, lsmp, lens, cam_z, sunt, sun4[4], sun16[16]; };
 // a light: c.w = type (0 rectangle, 1 disk, 2 point, 3 spot), u.w = shadow, v.w = radius (point, spot),
 // nl = emitting direction (area normal, spot axis), nl.w = cos of the spot's half angle, rad = radiance (area) or
 // intensity (point, spot), rad.w = the spot's blend width in cos units, p.x = linear slot (-1: none), p.y = area

@@ -268,7 +268,7 @@ bool q_shade(uint2 gid, instance_acceleration_structure as, thread const Scn& S,
                 Ls = Tb * F.sun_irr.rgb * NoL * (diffw / PI + msg * ggx_spec(s.N, V, sun_dir, rs, f0, f90));
                 if (refine == 0u) {
                     // (four of the 64 parts of the sun's disc, others in each pixel of a 4 x 4 block, for `q_sun`)
-                    float3 sd = (lean(F) & 8u) ? SP[4u * k + phase].sun4[((gid.x >> 1) & 1u) + 2u * ((gid.y >> 1) & 1u)].xyz : Q.rim[4u * k + ((k + phase) & 3u)].xyz;
+                    float3 sd = (lean(F) & 8u) ? SP[4u * k + phase].sun16[((gid.x >> 1) & 1u) + 2u * ((gid.y >> 1) & 1u) + 4u * ((gid.x >> 2) & 1u) + 8u * ((gid.y >> 2) & 1u)].xyz : Q.rim[4u * k + ((k + phase) & 3u)].xyz;
                     float3 t = ((sure.x | sure.y) >> 31) ? float3(sure.x >> 31) : transmittance(as, S, s.P + s.Ng * eps, sd, INFINITY, M_SH_OPAQUE, M_SH_TRANSP);
                     if (min3(t.x, t.y, t.z) >= 0.998f) srays += srays & 16u ? 1u : 0u; else if (max3(t.x, t.y, t.z) > 1e-3f) srays = 0u;
                     if (nsun == 0u) t0 = t; else if (any(abs(t - t0) > 0.02f)) same = false;

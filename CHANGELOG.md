@@ -1,5 +1,22 @@
 # Changes
 
+## 0.1.3
+
+**New, off unless you ask for it**
+- Faster light for shots in which large things move: `--later-rays 2 --bright-places 256 --move-mix 0.01`, or "Faster Light for Moving Things" in the add-on. The light everywhere is computed only at every
+  eighth frame or so (`--cache-every`). Between them, where large things move, the light on what the camera sees is computed for that very frame, so their shadows do not trail.
+- How much it saves depends on the shot. In five short stretches of a house film (12 pictures each, 16 samples, M3 Max, one run each) the graphics chip needed 6.4 s for the light
+  instead of 12.4 once (at 540x960), about the same in three, and 5.7 instead of 4.6 once (at 1080x1920).
+- The price: the light is slightly rougher. In two of these stretches the mean difference from the normal way was 0.11 and 0.02 levels of 255.
+- Beside a lamp or a shining material that fades, the light is then computed for each frame as soon as anything moves. That is slower, and closer to right: in a small test
+  scene with a falling board the largest error (blocks of 16x16 pixels) was about 3 levels with fading lamps and 2 with a fading glow; without the switches it was 27 and 21.
+- With `--tween 16`, frames in which large things move are then drawn in full.
+
+**Known**
+- `--move-mix 0.01` does not catch slim or small things that move fast: they can leave a faint shadow behind. `--move-mix 0.002` catches more and takes longer.
+
+Without these switches every picture stays as in 0.1.2.
+
 ## 0.1.2
 
 **Better pictures**

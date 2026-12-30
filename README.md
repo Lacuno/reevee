@@ -110,6 +110,8 @@ Please read the numbers with their conditions:
   or not drawn from behind. Any other closed shell counts as a solid thing: no light is kept for its inside. The log names every mesh taken for a room.
 - While something moves, the light bounced around it is computed at every eighth frame or more often and mixed in between. Behind a fast object
   a soft shadow can be missing or a faint trace of colour can stay. `--cache-every 1` computes it for every frame, which takes longer.
+- `--later-rays 2 --bright-places 256 --move-mix 0.01` ("Faster Light for Moving Things" in the add-on) can save light time in shots where large things move; how much depends on the shot.
+  The light is slightly rougher. Where a lamp or a shining material fades while things move, it can take longer than without. Off unless you ask for it.
 - Lamps that only dim, switch or change colour cost almost nothing while nothing else moves (up to 12 lamps). While objects move, the same holds
   for lamps that all change by one common factor. Otherwise the light is computed again and again, a second or more each time.
 - With depth of field, rough mirrors can show faint copies of what they reflect.

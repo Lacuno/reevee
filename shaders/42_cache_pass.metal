@@ -218,7 +218,7 @@ template <bool NEW, bool OWN, bool GLOW> kernel void cache_pass(uint gid [[threa
     // may meet counts by how densely each samples that direction (the balance heuristic): near by the spread rays find it, far away its places do
     // (in the later bounces too, every HOT_LATER-th of them, as they have fewer other rays: a shade's inside passes light on to itself, and that was found by chance again)
     uint later = delta ? (GLOW ? 4u : 1u) * HOT_LATER : 1u, nhot = NEW && seen ? (F.hot & 0xffffu) / later : 0u;
-    if (delta && nhot > 0u) K *= GLOW ? 4u : 8u;       // (what is bright by then is not only what was at first; such scenes are small, and it costs a tenth of their light)
+    if (delta && nhot > 0u) K *= F.pad6 ? F.pad6 : GLOW ? 4u : 8u;       // (what is bright by then is not only what was at first; such scenes are small, and it costs a tenth of their light. In a room with daylight outside it is two thirds; pad6: --later-rays)
     device const uint* hot = (device const uint*)(lights + (F.hot >> 16) + HOT_MAX);
     // (GLOW: the places' sum, how many give anything; then the one it stands at, what those before it gave, and what it gives. Threads that share a point all walk the same way and take
     // turns, so a point gets the same rays whether it is computed among millions or among a few: a local update compares the two)

@@ -630,6 +630,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let hot = std::cell::Cell::new(0u32); // Frame.hot
     // Glowing things are a good part of what the places stand on: a seen point then chooses among them (`cache_pass_glow`), so many rays of it
     let glow_rays = std::cell::Cell::new(0u32);
+    let whole_later_rays = std::cell::Cell::new(false); // --later-rays does not count for now
     let glow_shot = std::cell::Cell::new(false); // the glow changes in this shot
     let many = std::cell::Cell::new(false); // so many points are seen that choosing rays is worth weighing the places (with 20,000 the weighing costs more)
     let glow_max = if nslots == 0 && coarse != 0 { env_f("REEVEE_GLOW_RAYS", GLOW_RAYS as f32) as u32 } else { 0 };
@@ -664,6 +665,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             near_max: 0.25,
             nlights: nl,
             hot: hot.get(),
+            pad6: if whole_later_rays.get() { 0 } else { o.later_rays },
             nslots: nslots as u32,
             pad3: listed as u32,
             coarse,
@@ -1094,7 +1096,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let glows = !again && lit_cells.iter().filter(|x| look_of(x.0, x.1).1 > 0.0).map(|x| x.3 as f64 * x.4 as f64).sum::<f64>() > 0.1 * sum;
         // (where each point chooses its rays among them, there are more to choose from)
         let choose = glow_max > 0 && if again { glow_rays.get() > 0 } else { many.get() && (glows || glow_shot.get()) };
-        let hot_n = (env_f("REEVEE_HOT_N", if choose { HOT_MAX } else { HOT_N } as f32) as usize).min(HOT_MAX);
+        let hot_n = (env_f("REEVEE_HOT_N", if o.bright_places > 0 && !choose { o.bright_places } else if choose { HOT_MAX } else { HOT_N } as f32) as usize).clamp(1, HOT_MAX);
         eprintln!("cache: small bright surfaces: {} triangles, {} cells, light {:.3} m2 of the middle: {hot_n} places on them get rays", list.len(), lit_cells.len(), sum / mean as f64);
         if o.timing {
             let mut by: std::collections::BTreeMap<usize, (f64, f64, f64)> = Default::default();
@@ -1295,6 +1297,29 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let ma = mat_keys.keys().filter(|&&mi| mi < j.materials.len()).map(|&mi| (mi, mix_values(&fs, mi))).collect();
         Ok((ob, ma))
     };
+    // how much of frame f's picture a changing thing covers, about (its box seen from the camera; one outside the picture counts too, its shadow may be seen), and its size
+    let cover = |x: &[Vec3; 8], cam: &crate::scene::CameraDesc| -> (f32, f32) {
+        let mut e = [x[0].distance(x[1]), x[0].distance(x[2]), x[0].distance(x[4])];
+        e.sort_unstable_by(|a, b| b.total_cmp(a));
+        let size = x[0].distance(x[7]).max(1e-6);
+        let eye = Vec3::new(cam.matrix[3], cam.matrix[7], cam.matrix[11]);
+        let r = (x.iter().copied().sum::<Vec3>() / 8.0).distance(eye).max(size * 0.5);
+        let f = cam.lens_mm / r;
+        ((e[0] * f * e[1] * f / (cam.sensor_width_mm * cam.sensor_height_mm.unwrap_or(cam.sensor_width_mm))).min(1.0), size)
+    };
+    // and what a mix of the light at a and b gets wrong at f: (what it is off the way from a to b, how far it goes from a to b), each as a part of the picture
+    let mix_fault = |a: &Poses, f: &Poses, b: &Poses, w: f32, cam: &crate::scene::CameraDesc| -> (f32, f32) {
+        let mut sum = (0f32, 0f32);
+        for (oi, x) in &f.0 {
+            let (Some((_, p)), Some((_, q))) = (a.0.iter().find(|y| y.0 == *oi), b.0.iter().find(|y| y.0 == *oi)) else { continue };
+            if p == q && p == x { continue; }
+            let (c, size) = cover(x, cam);
+            let mean = |g: &dyn Fn(usize) -> f32| (0..8).map(g).sum::<f32>() / 8.0;
+            sum.0 += c * (mean(&|i| x[i].distance(p[i] + (q[i] - p[i]) * w)) / size).min(1.0);
+            sum.1 += c * (mean(&|i| p[i].distance(q[i])) / size).min(1.0);
+        }
+        sum
+    };
     if use_cache {
         let mut sigs: Vec<(u64, Vec<u8>, Vec<u32>)> = Vec::new(); // the cache's view of a frame, the part of it that cannot be mixed, and each object's grid of points (0: hidden)
         let hash = |v: &[u8]| v.iter().fold(v.len() as u64, |a, &x| (a ^ x as u64).wrapping_mul(0x100000001b3).rotate_left(23));
@@ -1412,11 +1437,17 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         if glow && !debug("no-idle") && in_place(x0, x1) {
                             continue;
                         }
+                        // no reason for light everywhere; `all_seen` weighs them picture by picture. But where a lamp's strength changes close by, `apart` finds nothing
+                        // (it cannot tell a lamp's change from a shadow's), so what is too small for `all_seen` would keep a stale shadow: there it asks as before
+                        let quiet = o.move_mix > 0.0 && { let (a, b) = (f.saturating_sub(every).max(i), (f + every).min(e)); (a..b).all(|k| lum[k].1 == lum[k + 1].1) };
                         if let Some(w) = way.get(oi) {
                             if d.iter().zip(w).map(|(a, b)| a.dot(*b)).sum::<f32>() >= 0.0 {
                                 continue;
                             }
-                            turn = true;
+                            // (the longest way through its box)
+                            let size = (0..4).map(|c| x1[c].distance(x1[7 - c])).fold(0f32, f32::max);
+                            if o.timing && !quiet { eprintln!("  turns at {}: {} {size:.3} m", sc.tracks[order[f]].frame, j.objects[*oi].name); }
+                            turn |= !quiet;
                         }
                         way.insert(*oi, d);
                     }
@@ -1429,6 +1460,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                             }
                             if let Some(w) = dir.insert((*mi, c), d) {
                                 turn |= w * d < 0.0;
+                                if o.timing && w * d < 0.0 { eprintln!("  turns at {}: material {}", sc.tracks[order[f]].frame, j.materials[*mi].name); }
                             }
                         }
                     }
@@ -1490,8 +1522,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         let [a, f, b] = [ta, tf, tb].map(|i| &sc.tracks[i]);
         let (sa, sf, sb) = (state_of(a), state_of(f), state_of(b));
         let (fa, ff, fb) = (frame_set(a)?, frame_set(f)?, frame_set(b)?);
-        let mut ws: Vec<f64> = Vec::new();
-        let mut add = |d0: f64, d1: f64| if d0 + d1 > 1e-7 { ws.push(d0 / (d0 + d1)) };
+        let mut ws: Vec<(f64, f64)> = Vec::new(); // (how far, how much it counts: with --move-mix as much as it covers of the picture; many crumbs outvoted a few boards)
+        let mut add = |d0: f64, d1: f64, c: f64| if d0 + d1 > 1e-7 { ws.push((d0 / (d0 + d1), c)) };
+        let mut most = 0f64;
         let glow = !debug("no-idle") && mat_keys.keys().filter(|&&mi| mi < j.materials.len()).any(|&mi| { let (x, y) = (mix_values(&fa, mi), mix_values(&fb, mi)); x != y && x[8..11].iter().chain(&y[8..11]).any(|&e| e > 0.0) });
         for (k, &oi) in inst_objs.iter().enumerate() {
             if !dynamic[oi] || rattles[k] || !sf[oi].visible {
@@ -1509,7 +1542,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             if glow && in_place(&boxes[ma].map(|p| xf_point(&sa[oi].matrix, p)), &boxes[mb].map(|p| xf_point(&sb[oi].matrix, p))) && in_place(&boxes[ma].map(|p| xf_point(&sa[oi].matrix, p)), &boxes[mf].map(|p| xf_point(&sf[oi].matrix, p))) {
                 continue;
             }
-            add(way(ma, &sa[oi].matrix, mf, &sf[oi].matrix), way(mf, &sf[oi].matrix, mb, &sb[oi].matrix));
+            let c = if o.move_mix > 0.0 && mf < boxes.len() { cover(&boxes[mf].map(|p| xf_point(&sf[oi].matrix, p)), &f.camera).0 as f64 + 1e-9 } else { 1.0 };
+            most = most.max(c);
+            add(way(ma, &sa[oi].matrix, mf, &sf[oi].matrix), way(mf, &sf[oi].matrix, mb, &sb[oi].matrix), c);
         }
         for &mi in mat_keys.keys() {
             if mi >= j.materials.len() {
@@ -1518,9 +1553,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let v = |fs: &FrameSet| mix_values(fs, mi);
             let (x, y, z) = (v(&fa), v(&ff), v(&fb));
             let d = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(a, b)| (a - b).abs() as f64).sum::<f64>();
-            add(d(&x, &y), d(&y, &z));
+            add(d(&x, &y), d(&y, &z), if o.move_mix > 0.0 && most > 0.0 { most } else { 1.0 });
         }
-        Ok(if ws.is_empty() { (f.frame - a.frame) as f32 / (b.frame - a.frame).max(1) as f32 } else { (ws.iter().sum::<f64>() / ws.len() as f64) as f32 }.clamp(0.0, 1.0))
+        Ok(if ws.is_empty() { (f.frame - a.frame) as f32 / (b.frame - a.frame).max(1) as f32 } else { (ws.iter().map(|x| x.0 * x.1).sum::<f64>() / ws.iter().map(|x| x.1).sum::<f64>()) as f32 }.clamp(0.0, 1.0))
     };
     mem("cache");
     let mut prev_state: Option<Vec<ObjState>> = None;
@@ -1546,6 +1581,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         };
         gpu::encode_plain(cmd, &gpu.lamps, &bound, MTLSize { width: r[1] as usize, height: 1, depth: 1 }, MTLSize { width: 256, height: 1, depth: 1 });
     };
+    // (--move-mix, where lamps or shining materials change) an anchor's light as the pass before the last left it: what `around` needs of the points that no camera sees. The last pass does not compute these: they hold a neighbour's there
+    let mut held_less: Vec<(usize, Buf)> = Vec::new();
+    let keep_less = o.move_mix > 0.0 && npass > 1 && plan.values().any(|p| p.2.is_some());
     let mut held: Vec<(usize, Buf, Buf, Buf)> = Vec::new(); // anchors' results: (track, cache, slots, lamps' direct light)
     let mut mix_buf: Option<(Buf, Buf)> = None;
     let mut apart: Option<((usize, usize, bool), Vec<u32>)> = None; // two anchors, and the points they disagree on (`far_apart`)
@@ -1684,6 +1722,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let last_use: std::collections::HashMap<usize, usize> = frames.iter().enumerate().flat_map(|(k, f)| plan.get(f).filter(|p| p.0 != p.1).into_iter().flat_map(move |p| [(p.0, k), (p.1, k)])).collect();
     let mut drawn = 0; // (a frame that tracks.json does not have is no picture that anybody fetches)
     for (nth, &f) in frames.iter().enumerate() {
+        let mut own_light = false; // (--move-mix computed what is seen for this very picture)
         let Some(tr) = sc.tracks.iter().find(|t| t.frame == f) else {
             eprintln!("frame {f}: not in tracks.json, skipped");
             continue;
@@ -1790,6 +1829,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         h.add("graphs", graphs.as_ref().map(|g| format!("{}{}", crate::graph::NODES_METAL, g.source)).unwrap_or_default().as_bytes());
                         h.add("machine", gpu.machine().as_bytes());
                         h.add("layout", bytemuck::cast_slice(&[total as u32, npass as u32, nslots as u32 | (group.is_some() as u32) << 16, cflags, o.cache_rays, o.cache_rays2, key_fs.gl_cache.len() as u32, acols.len() as u32]));
+                        if o.bright_places > 0 || o.later_rays > 0 { h.add("bright places", bytemuck::cast_slice(&[o.bright_places as u32, o.later_rays])); }
                         h.add("world", bytemuck::cast_slice(&[key_fs.sun_irr, key_fs.sun_dir, ambient, [j.world.sky_strength, 0.0, 0.0, 0.0]]));
                         h.add("skyl", bytemuck::cast_slice(&sky_hash.done()));
                         h.add("pos", bytemuck::cast_slice(pos));
@@ -2553,6 +2593,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         par_copy(&b1, &b_slots, total * nslots);
                     }
                     held.push((ai, b0, b1, b2));
+                    if keep_less {
+                        let b = match held_less.iter().position(|x| !held.iter().any(|h| h.0 == x.0)) { Some(q) => held_less.swap_remove(q).1, None => gpu.buffer(total * 8) };
+                        par_copy(&b, &pbuf[npass - 2], total);
+                        held_less.push((ai, b));
+                    }
                     apart = None;
                 }
                 }
@@ -2601,11 +2646,22 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     }
                     // An object that grows between the anchors has other points here than there: all of them are computed, on this frame's mesh
                     let grown: Vec<usize> = (0..inst_objs.len()).filter(|&k| { let oi = inst_objs[k]; let m = |s: &[ObjState]| s[oi].mesh.map(|m| src[m]); dynamic[oi] && descs[k].mask != 0 && gm[gi[k].mesh as usize].tri_count > 0 && (m(&sa) != m(&state) || m(&sb) != m(&state)) }).collect();
+                    // a board that falls past a wall shades it in this picture and at neither end (`list` does not know: the ends agree). Where that much moves, all that is seen is
+                    // computed for this picture, and the inside of a gap that has just opened with it (what lies beside what is seen, `need`)
+                    // (a fading lamp is no reason to leave it out; what the light around lacks is added below. The mix then goes by the lamp's way, not by the time)
+                    let all_seen = o.move_mix > 0.0 && coarse != 0 && {
+                        let (a, b) = (&sc.tracks[ta], &sc.tracks[tb2]);
+                        let (d, way) = mix_fault(&poses(a)?, &poses(&sc.tracks[ti])?, &poses(b)?, how_far.unwrap_or((f - a.frame) as f32 / (b.frame - a.frame).max(1) as f32), &sc.tracks[ti].camera);
+                        if o.timing { eprintln!("  moves between {} and {}: {d:.4} off the way, {way:.4} of the picture", a.frame, b.frame); }
+                        d + 0.25 * way > if how_far.is_some() { 0.02 * o.move_mix } else { o.move_mix } // (beside a fading lamp `apart` names nothing, not even the places where the two ends differ: a fiftieth is enough there)
+                    };
+                    own_light = all_seen;
+                    if all_seen { list = (0..total as u32).collect(); }
                     if coarse != 0 {
                         let pts: &[[u32; 4]] = Gpu::read(&b_pts, total);
                         // (what no camera sees may stay a mix; but not close to a seen point, it would lend the later anchor's light)
                         let nd = need.borrow();
-                        list.retain(|&i| pts[i as usize][0] & (PT_SEEN | PT_NEAR) != 0 && nd[i as usize] != 0);
+                        list.retain(|&i| if all_seen { nd[i as usize] as usize >= npass } else { pts[i as usize][0] & (PT_SEEN | PT_NEAR) != 0 && nd[i as usize] != 0 });
                     }
                     let mut nf = list.len();
                     if nf > 0 || !grown.is_empty() {
@@ -2652,6 +2708,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         let hot_here = hot_key.borrow();
                         set_hot(second.as_ref().map_or(hot_here.as_ref(), |b| b.hot.as_ref()).filter(|h| (0..h.objs.len()).all(|k| !h.objs[k] || (gi[k].m == key_gi[k].m && gi[k].mesh == key_gi[k].mesh && descs[k].mask == key_descs[k].mask))));
                         let some = |ps| run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, nf)), ps, fs.sun_irr, fs.sun_dir, fs.gl_cache.len() as u32, None, false);
+                        // (beside a glow the later bounces here still aim at what is bright at first, as only an anchor looks for what is bright by then; with --later-rays 2 a wall was 9 levels off)
+                        whole_later_rays.set(second.as_ref().map_or(hot_here.as_ref(), |b| b.hot.as_ref()).is_some_and(|h| h.glows));
                         if how_far.is_some() && npass > 1 {
                             // Lamps or shining materials change on the way too, so the later anchor's light around these points is too weak or too strong: a wall that grew while the lamps
                             // faded out fell 13 levels short just behind each anchor. So what the light around them differs by, mix less anchor, is added to what their first bounce meets: light adds up, so that is what they lack (a negative number is right too)
@@ -2661,10 +2719,22 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                             let b = gpu.buffer(total * 8);
                             par_copy(&b, &pbuf[0], total);
                             let own = { let mut v = vec![0u64; total.div_ceil(64)]; list.iter().for_each(|&i| v[i as usize / 64] |= 1 << (i % 64)); v };
-                            par_each(bytemuck::cast_slice_mut::<u8, [u16; 4]>(Gpu::bytes_mut(&b, total * 8)), &|i, x| if mix[i] != end[i] && own[i / 64] >> (i % 64) & 1 == 0 {
-                                let (v, m, e) = (half_rgb(x), half_rgb(&mix[i]), half_rgb(&end[i]));
-                                (0..3).for_each(|c| { let y = v[c] + m[c] - e[c]; x[c] = half_of(y.abs()) | if y < 0.0 { 0x8000 } else { 0 } });
-                            });
+                            let less = |t: usize| held_less.iter().find(|x| x.0 == t).map(|x| Gpu::read::<[u16; 4]>(&x.1, total));
+                            if let (Some(a), Some(z)) = (less(ta), less(tb2)) {
+                                // where all that is seen is computed this counts for much more: the light of the pass before the last (`held_less`), and what the lamps themselves throw there, which is kept apart
+                                // and is the later anchor's too. Without the one a room under a fading glow was up to 4 levels too bright, without the other one under fading lamps 2.4 too dark. (Without --move-mix all stays as it was)
+                                let own_at = nslots * total;
+                                let (la, lz): (&[[u16; 4]], &[[u16; 4]]) = (Gpu::read(&ha.3, own_at + total), Gpu::read(&hb.3, own_at + total));
+                                par_each(bytemuck::cast_slice_mut::<u8, [u16; 4]>(Gpu::bytes_mut(&b, total * 8)), &|i, x| if own[i / 64] >> (i % 64) & 1 == 0 && (a[i] != z[i] || la[own_at + i] != lz[own_at + i]) {
+                                    let (v, a, z, la, lz) = (half_rgb(x), half_rgb(&a[i]), half_rgb(&z[i]), half_rgb(&la[own_at + i]), half_rgb(&lz[own_at + i]));
+                                    (0..3).for_each(|c| { let y = v[c] + (1.0 - w) * (a[c] - z[c] + la[c] - lz[c]); x[c] = half_of(y.abs()) | if y < 0.0 { 0x8000 } else { 0 } });
+                                });
+                            } else {
+                                par_each(bytemuck::cast_slice_mut::<u8, [u16; 4]>(Gpu::bytes_mut(&b, total * 8)), &|i, x| if mix[i] != end[i] && own[i / 64] >> (i % 64) & 1 == 0 {
+                                    let (v, m, e) = (half_rgb(x), half_rgb(&mix[i]), half_rgb(&end[i]));
+                                    (0..3).for_each(|c| { let y = v[c] + m[c] - e[c]; x[c] = half_of(y.abs()) | if y < 0.0 { 0x8000 } else { 0 } });
+                                });
+                            }
                             around.replace(Some(b));
                             some(1..npass);
                             ms += crate::prof::sent_ms();
@@ -2673,6 +2743,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                             some(0..npass);
                             ms += crate::prof::sent_ms();
                         }
+                        whole_later_rays.set(false);
                         let one = |to: &Buf, from: &Buf, o: usize| {
                             let f: &[u64] = Gpu::read(from, o + total);
                             let t: &mut [u64] = bytemuck::cast_slice_mut(Gpu::bytes_mut(to, (o + total) * 8));
@@ -2999,6 +3070,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let (ea, eb) = ends[&f];
             if !use_vis || [fa, fb, ea, eb].iter().any(|x| finished.get(x).is_none_or(|p| p.1.is_none())) {
                 Some("depth of field")
+            } else if own_light {
+                // (--tween compares the two neighbours, and these agree where a shadow passed between them: 12 levels off)
+                Some("big things that move, their light computed for each picture (--move-mix)")
             } else if nlights > 31 {
                 Some("more than 31 lamps")
             } else if !steady(&sc, fa, f, fb) {

@@ -29,6 +29,8 @@ class ReeveeSettings(bpy.types.PropertyGroup):
     faster_animation: bpy.props.BoolProperty(name="Faster Animation (experimental)", default=False, description="Draw some frames in full and take from them what stays the same "
                                              "in the frames between. If you change the colours strongly afterwards, the normal way suits better. Moving things behind several panes or a half clear surface, and mirror images seen "
                                              "through glass, can lose pieces. Stills are always drawn in full")
+    quicker_light: bpy.props.BoolProperty(name="Faster Light for Moving Things", default=False, description="For animations in which large things move: work out the light everywhere less often, and with fewer rays. "
+                                          "Slightly rougher: light on walls and wood can look a little more mottled. Stills are not changed")
 
 
 class REEVEE_OT_check(bpy.types.Operator):
@@ -139,6 +141,7 @@ class RENDER_PT_reevee(Panel, bpy.types.Panel):
         layout.prop(s, "samples")
         layout.prop(s, "light_quality")
         layout.prop(s, "sky_sun")
+        layout.prop(s, "quicker_light")
         layout.prop(s, "faster_animation")
         if s.faster_animation and s.samples != job.TWEEN_SAMPLES:
             paragraph(layout, context, f"Faster Animation works with {job.TWEEN_SAMPLES} samples only: every frame is drawn in full now.", "INFO")

@@ -27,6 +27,9 @@ const USAGE: &str = "usage:
                 [--cache-rays N] [--cache-rays2 N] [--bounces N] [--texel M] [--cache-budget POINTS] [--subject-max M]
                 [--cache-dir DIR] [--cache-dir-gb G]     keep finished light caches there and use them again (2 GB; the oldest used go first)
                 [--cache-every N]                        while something changes, compute the light every N frames at most and mix between (8; 1 = every frame)
+                [--move-mix X]                           with things that move: light everywhere only every --cache-every-th picture; between them, where they move over more than X of the picture's area, on all that is seen (0 = off: whatever turns back asks for new light everywhere; 0.01 is a good number, 0.002 catches slim things too and is slower)
+                [--later-rays N]                         rays of the later bounces where small bright surfaces shine, times --cache-rays2 (0 = 8; 1 or 2 is faster)
+                [--bright-places N]                      places on small bright surfaces that every point sends a ray to (0 = 1024, or 4096 for a glow; up to 4096)
                 [--lamp-groups 0|1]                      lamps that change by one common factor while objects move: compute their light once and scale it (1; 0: compute it anew each time)
                 [--cache-attach M] [--cache-full]        an object that stays within M of its place all through the shot keeps its light (0.02 m; 0 follows every move); recompute every point on each change (a test)
                 [--shade-all]                            shade all samples of every pixel in full (the default does so only where they differ)
@@ -53,7 +56,7 @@ const USAGE: &str = "usage:
   reevee exrstat FILE.exr x,y,w,h ...
   reevee exrdiff A.exr B.exr";
 
-const RENDER_VALUES: &[&str] = &["--scene", "--out", "--frames", "--samples", "--res", "--cache-rays", "--cache-rays2", "--bounces", "--texel", "--cache-budget", "--subject-max", "--hide", "--cache-attach", "--cache-every", "--shade-tol", "--ahead", "--cache-dir", "--cache-dir-gb", "--spec-trace", "--filter-width", "--debug", "--pick", "--ref-probe", "--ref-bounces", "--profile", "--ablate", "--lean-tol", "--tween", "--lamp-groups"];
+const RENDER_VALUES: &[&str] = &["--scene", "--out", "--frames", "--samples", "--res", "--cache-rays", "--cache-rays2", "--move-mix", "--bright-places", "--later-rays", "--bounces", "--texel", "--cache-budget", "--subject-max", "--hide", "--cache-attach", "--cache-every", "--shade-tol", "--ahead", "--cache-dir", "--cache-dir-gb", "--spec-trace", "--filter-width", "--debug", "--pick", "--ref-probe", "--ref-bounces", "--profile", "--ablate", "--lean-tol", "--tween", "--lamp-groups"];
 const RENDER_FLAGS: &[&str] = &["--exr", "--light-threshold", "--rays", "--timing", "--no-cache", "--cache-full", "--shade-all", "--no-lean", "--raw", "--show-cache", "--no-graphs", "--profile-counts", "--lean", "--hold", "--no-jpeg"];
 const DEBUG_WORDS: &[&str] = &["primary", "traversal", "noshadow", "nosun", "norefl", "sun16", "sunref", "lamps-all", "nolamps", "no-tiebreak", "tie-old", "tie-all", "tie-keep", "tie-movers", "no-place", "no-close", "no-coarse", "no-need", "no-hot", "no-idle", "no-slots", "no-split", "vtx-mean", "cache-sunray", "shadow-twostep", "id", "shade-map", "lamp-rays", "none", "no-bend", "lean-1", "lean-2", "lean-4", "lean-8", "lean-16", "lean-32", "lean-map"];
 
@@ -165,6 +168,9 @@ fn main() {
                 cache_dir: get("--cache-dir").map(PathBuf::from),
                 cache_dir_gb: num(get("--cache-dir-gb"), "--cache-dir-gb", 2.0)?,
                 cache_every: num(get("--cache-every"), "--cache-every", 8)?,
+                move_mix: num(get("--move-mix"), "--move-mix", 0.0)?,
+                later_rays: num(get("--later-rays"), "--later-rays", 0)?,
+                bright_places: num(get("--bright-places"), "--bright-places", 0)?,
                 lamp_groups: num::<u32>(get("--lamp-groups"), "--lamp-groups", 1)? > 0,
                 cache_attach: num(get("--cache-attach"), "--cache-attach", 0.02)?,
                 shade_all: has("--shade-all"),

@@ -31,7 +31,12 @@ For an animation press Ctrl F12. Blender's own output settings, colour managemen
 | Samples | samples per pixel, 1 to 256; more give smoother edges and soft shadows |
 | Light Quality | Draft: 64 rays, 2 bounces. Normal: 256 rays, 3 bounces. High: 1024 rays, 6 bounces: brighter rooms, less blotchy, slower |
 | Sun of the Sky Texture | on: its sun shines, as in Cycles. Off: as in EEVEE |
+| Faster Light for Moving Things | for animations in which large things move: the light everywhere is worked out less often, and with fewer rays. Slightly rougher. Off at first; stills are not changed |
 | Faster Animation (experimental) | for animations with 16 samples: some frames are drawn in full, and the frames between take from them what stays the same. Off at first |
+
+**When to switch Faster Light for Moving Things on.** It helps where large things move in rooms with small bright spots, such as daylight outside a window. Where the light was not the slow
+part it brings nothing, and where a lamp or a shining material fades while things move it can take longer. Walls and wood can come out a little more mottled. Slim or
+small things that move fast can still leave a faint shadow behind. With Faster Animation, frames in which large things move are drawn in full.
 
 **When to switch Faster Animation on.** It is experimental: things that move behind two or more panes or behind a half clear (alpha) surface, and mirror
 images seen through glass, can lose pieces. Look at the result if your scene has them. It helps where one picture takes long: large pictures, glass, many lamps. Small, simple scenes gain

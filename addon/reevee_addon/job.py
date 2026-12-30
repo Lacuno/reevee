@@ -18,6 +18,7 @@ QUALITY = {                                                    # rays for the fi
     "HIGH": ("1024", "256", "6"),
 }
 TWEEN = 16                                                     # "Faster Animation": so many frames from one picture drawn in full to the next
+QUICKER_LIGHT = ["--later-rays", "2", "--bright-places", "256", "--move-mix", "0.01"]     # "Faster Light for Moving Things"
 TWEEN_SAMPLES = 16                                             # the program can do it with this number of samples only
 AHEAD = 4                                                      # finished pictures that may wait for Blender
 reports = {}                                                   # scene name -> list of lines
@@ -147,6 +148,7 @@ class Job:
         self.scene, self.layer, self.frames, self.step = scene.name, layer, list(frames), step
         self.samples, self.quality, self.sky_sun = s.samples, s.light_quality, s.sky_sun
         self.faster = s.faster_animation and self.samples == TWEEN_SAMPLES and len(self.frames) > 2
+        self.quicker_light = s.quicker_light and len(self.frames) > 1
         self.auto = scripts.allowed()
         try:
             self.folder = leftovers.make()
@@ -210,7 +212,7 @@ class Job:
         rays, rays2, bounces = QUALITY[self.quality]
         self.fetched = 0
         # --ahead: the disk never holds more than a few pictures. --hold: the program ends by itself when its input closes, so also if Blender crashes
-        self.proc = Process([system.PROGRAM, "render", "--scene", self.out, "--out", self.pictures, *self.chosen(), "--exr", "--no-jpeg", "--hold", "--ahead", str(AHEAD), *(["--tween", str(TWEEN)] if self.faster else []), "--cache-rays", rays, "--cache-rays2", rays2, "--bounces", bounces], self.folder)
+        self.proc = Process([system.PROGRAM, "render", "--scene", self.out, "--out", self.pictures, *self.chosen(), "--exr", "--no-jpeg", "--hold", "--ahead", str(AHEAD), *(["--tween", str(TWEEN)] if self.faster else []), *(QUICKER_LIGHT if self.quicker_light else []), "--cache-rays", rays, "--cache-rays2", rays2, "--bounces", bounces], self.folder)
         self.proc.say(b"\n")
 
     def chosen(self):

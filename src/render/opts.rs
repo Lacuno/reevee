@@ -32,6 +32,12 @@ pub struct Opts {
     pub cache_every: usize,
     /// 0: off, whatever turns back asks for new light everywhere. Above: only every --cache-every-th picture gets that, and those between, where things that move cover and leave more than this part of the picture, all that is seen
     pub move_mix: f32,
+    /// --move-mix computes only what a moving thing reaches in this very picture, not all that is seen
+    pub local_mix: bool,
+    /// a lamp's strength may lie so far (a part of its greatest) off the way between two anchors
+    pub lamp_mix: f32,
+    /// a thing with up to so many points that grows from picture to picture asks for no new light everywhere (0: 200,000)
+    pub grow_max: u32,
     /// how many times --cache-rays2 what is seen gets in the later bounces where small bright surfaces shine (0: 8 times, or 4 for a glow)
     pub later_rays: u32,
     /// how many places on small bright surfaces get rays (0: as many as before, 1024 or 4096)

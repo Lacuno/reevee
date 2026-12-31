@@ -7,7 +7,7 @@
 // (pass 1), 4 = the direct sun or a lamp on it changes (esun). Not a bound but a test: a ray that meets the same
 // surface in both states, or whose changed hit lies behind an unchanged opaque surface, changes nothing.
 #define M_CHANGED 64u       // instance mask bit: the object's materials changed (set beside its indirect bits)
-struct TouchP { float4 lo, hi;     // the box of the changed triangles; lo.w = how far along a bounce ray they are looked for
+struct TouchP { float4 lo, hi;     // the box of the changed triangles; lo.w = how far along a bounce ray they are looked for; hi.w = the part of a point's rays that must meet them (0: one ray is enough)
     uint k0, k1, any_tr, any_mat; };
 inline bool apart(float a, float b) { return abs(a - b) > 1e-4f * (1.0f + min(a, b)); }
 #if ZN_PART != 1
@@ -76,6 +76,7 @@ kernel void cache_touch(uint gid [[thread_position_in_grid]],
             // (a bounce that one ray in 128 sees is under 1 %. a point close to the camera has four times the rays for a smooth picture; whether
             // anything changed for it a quarter of them tells as well as at any other point)
             uint step = set ? (F.coarse != 0u ? 2u : 1u) : (pt.z & 0x80000000u) ? CLOSE_RAYS(0u) : 1u;
+            uint least = uint(T.hi.w * float(K / step)), met = 0u;
             for (uint k = 0; k < K; k += step) {
                 float3 d = cache_dir(k, K, t, b, N);
                 if (dot(d, Ng) <= 0.0f || (cs.on && !ray_box(P, d, lo - R, hi + R, reach))) continue;      // (first the cheap test: from anywhere in the cell)
@@ -96,15 +97,16 @@ kernel void cache_touch(uint gid [[thread_position_in_grid]],
                     mat = tm < FAR && tm <= m * 1.0001f + 1e-4f;
                 }
                 if (set == 0) {
-                    if (tr || (a < FAR) != (c < FAR)) { bits |= bit; break; }
+                    if ((tr || (a < FAR) != (c < FAR)) && ++met > least) { bits |= bit; break; }
                 } else if (apart(a, c) || tr || mat) {
-                    if (hit_t(as_rest, o, d, min(m, min3(ta, tc, tm)), M_IND_OPAQUE, true) == FAR) { bits |= bit; break; }
+                    if (hit_t(as_rest, o, d, min(m, min3(ta, tc, tm)), M_IND_OPAQUE, true) == FAR && ++met > least) { bits |= bit; break; }
                 }
             }
         }
     }
     o = P + Ng * eps;
     // (the rays to small bright surfaces, every fourth)
+    uint met = 0u, least = uint(T.hi.w * float((F.hot & 0xffffu) / 4u));
     if (pt.x & PT_SEEN) for (uint q = gid & 3u; q < (F.hot & 0xffffu) && !(bits & 2u); q += 4u) {
         GLight l = lights[(F.hot >> 16) + q];
         float3 dv = l.c.xyz - o; float dist = length(dv) * 0.9999f - 2e-4f; float3 d = normalize(dv);
@@ -112,7 +114,7 @@ kernel void cache_touch(uint gid [[thread_position_in_grid]],
         uint m = M_IND_OPAQUE | M_IND_TRANSP;
         if (hit_t(as_both, o, d, dist, m, true) == FAR) continue;
         bool a = hit_t(as_old, o, d, dist, m, true) < FAR, c = hit_t(as_new, o, d, dist, m, true) < FAR;
-        if ((a != c || (T.any_tr && a)) && hit_t(as_rest, o, d, dist, M_IND_OPAQUE, true) == FAR) bits |= 2u;
+        if ((a != c || (T.any_tr && a)) && hit_t(as_rest, o, d, dist, M_IND_OPAQUE, true) == FAR && ++met > least) bits |= 2u;
     }
     // the direct sun and the lamps the bounce passes look up
     if (fl(F) & F_SUN) {

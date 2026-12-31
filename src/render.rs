@@ -645,7 +645,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let pass_rays = |pass: usize| match pass { 0 => o.cache_rays, 1 => (o.cache_rays / 2).max(16), p => (o.cache_rays2 >> (p - 2)).max(16) };
     // What a change is, for pass 0 of a local update (KEEP_ in the shaders): the changed triangles, before and after, their box,
     // the touch kernel's bits
-    struct Change { both: Accel, blas: Vec<Accel>, lo: [f32; 4], hi: [f32; 4], bits: Vec<u8> }
+    struct Change { both: Accel, blas: Vec<Accel>, lo: [f32; 4], hi: [f32; 4], bits: Vec<u8>, whole: bool } // (whole, the lamps' strengths change too, so every point gets their light anew; the sky's stays where nothing moved)
     const KEEP_SKY: u32 = 0x8000_0000;
     const KEEP_FACE: u32 = 0x4000_0000;
     let pass_frame = |pass: usize, sun_irr: [f32; 4], sun_dir: [f32; 4], nl: u32, listed: bool| -> Frame {
@@ -693,7 +693,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 let change = change.filter(|_| pass == 0);
                 if let (Some(c), Some(p)) = (change, &mut part) {
                     let pts: &[[u32; 4]] = Gpu::read(&b_pts, total);
-                    p.retain(|&i| pts[i as usize][0] & PT_COPY != 0 || c.bits[i as usize] & 13 != 0);
+                    p.retain(|&i| c.whole || pts[i as usize][0] & PT_COPY != 0 || c.bits[i as usize] & 13 != 0);
                 }
                 if part.as_ref().is_some_and(|p| p.is_empty()) {
                     continue;
@@ -1153,6 +1153,128 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         crate::prof::send(&cmd, "compute");
     };
 
+    // Which points a change from the stage `old` to the stage `new` reaches: the touch kernel, against the triangles that are in one of the two and not in the other. a closure of its
+    // own, as the pictures between two anchors ask too (`--local-mix`). `cbi`, `cdescs`: the new stage as the cache sees it. Returns the change and the GPU ms.
+    type StageOf<'a> = (&'a [GInst], &'a [InstDesc], &'a [ObjState]);
+    // `least`: what part of a point's rays must meet the change (0: one is enough); `asked`: only points that are needed up to so many passes; `not`: things whose own points are not asked
+    let touch_of = |old: StageOf, new: StageOf, cdescs: &[InstDesc], cbi: &Buf, changed: &[usize], same_mats: &[bool], reach: f32, fs: &FrameSet, (least, asked, not): (f32, u8, &[usize])| -> (Change, f64) {
+        let mut ms = 0.0;
+        let ind = MASK_IND;
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let (mut any_tr, mut any_mat) = (false, false);
+        let mut od: Vec<InstDesc> = Vec::new();
+        let mut nd: Vec<InstDesc> = Vec::new();
+        let mut rest = cdescs.to_vec();
+        let (mut didx, mut dplan): (Vec<u32>, Vec<Vec<(usize, usize, usize)>>) = (Vec::new(), Vec::new());
+        for (ci, &k) in changed.iter().enumerate() {
+            let oi = inst_objs[k];
+            rest[k].mask = 0;
+            // only the triangles that are in one of the two stages and not in the other (a wall whose
+            // reveal moves, a tape being laid); all of them when the material or the visibility changed
+            let sides = [(old.0[k].mesh as usize, &old.2[oi].matrix), (new.0[k].mesh as usize, &new.2[oi].matrix)];
+            let keys: Vec<Vec<[[u32; 3]; 3]>> = if same_mats[ci] && old.1[k].mask == new.1[k].mask { sides.iter().map(|&(mi, m)| tri_keys(&sc.meshes[mi], m)).collect() } else { vec![vec![], vec![]] };
+            let sets: Vec<std::collections::HashSet<&[[u32; 3]; 3]>> = keys.iter().map(|v| v.iter().collect()).collect();
+            for (side, (src_d, out)) in [(&old.1[k], &mut od), (&new.1[k], &mut nd)].into_iter().enumerate() {
+                let mut d = *src_d;
+                let (mi, m) = sides[side];
+                let io = didx.len();
+                if d.mask != 0 {
+                    let ms = &sc.meshes[mi];
+                    for (t, c) in ms.idx.chunks_exact(3).enumerate() {
+                        if keys[side].get(t).is_some_and(|x| sets[1 - side].contains(x)) {
+                            continue;
+                        }
+                        didx.extend_from_slice(c);
+                        for &i in c {
+                            let q = xf_point(m, Vec3::from(ms.pos[i as usize]));
+                            lo = lo.min(q);
+                            hi = hi.max(q);
+                        }
+                    }
+                }
+                let nt = (didx.len() - io) / 3;
+                if nt == 0 {
+                    d.mask = 0;
+                }
+                d.as_index = dplan.len() as u32;
+                dplan.push(vec![(gm[mi].vtx_off as usize, io, nt)]);
+                any_tr |= d.mask & (8 | 32) != 0;
+                if !same_mats[ci] && d.mask & ind != 0 {
+                    d.mask |= 64;
+                    any_mat = true;
+                }
+                out.push(d);
+            }
+        }
+        let (rt, rtb, rgo) = make_tlas(&rest);
+        if didx.is_empty() {
+            didx.extend([0, 0, 0]);
+            dplan[0] = vec![(0, 0, 1)]; // (all hidden; the masks are 0)
+        }
+        let (dblas, _) = gpu.build_blas_groups(&b_pos, &gpu.buffer_from(&didx), &dplan, false);
+        let ot = gpu.build_tlas(&dblas, &gpu.buffer_from(&od), od.len());
+        let nt = gpu.build_tlas(&dblas, &gpu.buffer_from(&nd), nd.len());
+        // both states together: one ray through it tells that most rays meet no change at all
+        let bd: Vec<InstDesc> = od.iter().chain(&nd).copied().collect();
+        let abt = gpu.build_tlas(&dblas, &gpu.buffer_from(&bd), bd.len());
+        let tp = TouchP { lo: (lo - Vec3::splat(1e-3)).extend(reach).into(), hi: (hi + Vec3::splat(1e-3)).extend(least).into(), k0: o.cache_rays, k1: (o.cache_rays / 2).max(16), any_tr: any_tr as u32, any_mat: any_mat as u32 };
+        let fr = Frame { flags: cflags, sun_irr: fs.sun_irr, sun_dir: fs.sun_dir, near_max: 0.25, nlights: fs.gl_cache.len() as u32, hot: hot.get(), npoints: total as u32, coarse, last: npass as u32 - 1, ..Default::default() };
+        let bout = gpu.buffer(total);
+        let nd = need.borrow();
+        let nd: &[u8] = &nd;
+        let mut list = par_pick(total, &|i| nd[i] >= asked);
+        if !not.is_empty() { list.retain(|&i| !not.iter().any(|&k| slot_of(k).contains(&(i as usize)))); }
+        let bl = gpu.buffer_from(&list);
+        let tblas: Vec<Accel> = all_blas.iter().chain(&dblas).cloned().collect();
+        let mut start = 0;
+        while start < list.len() {
+            let end = (start + (1 << 21)).min(list.len());
+            let range = [start as u32, end as u32];
+            let cmd = gpu.queue.commandBuffer().unwrap();
+            let lights_now = b_lights_cache.borrow().clone();
+            let bound = gpu::Bound {
+                tlas: &rt,
+                blas: &tblas,
+                textures: &[],
+                buffers: vec![(1, &b_pos), (2, &b_nrm), (4, &b_idx), (6, &b_gm), (7, cbi), (11, &b_ctri), (12, &pbuf[0]), (17, &b_pts), (18, &bout), (20, &rtb), (21, &rgo), (22, &lights_now), (27, &bl)],
+                bytes: vec![(13, bytemuck::bytes_of(&fr)), (14, bytemuck::bytes_of(&tp)), (19, bytemuck::bytes_of(&range))],
+                tex_slots: vec![],
+            };
+            gpu::encode_with(&cmd, &gpu.touch, &bound, &[(15, &ot), (16, &nt), (3, &abt)], MTLSize { width: end - start, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
+            crate::prof::run(&cmd, "compute");
+            ms += gpu::gpu_ms(&cmd);
+            start = end;
+        }
+        let mut v = Gpu::read::<u8>(&bout, total).to_vec();
+        // the changed objects' own points, where their surface moved (or is another mesh)
+        for &k in changed {
+            let oi = inst_objs[k];
+            let (km, cm) = (old.0[k].mesh as usize, new.0[k].mesh as usize);
+            if new.1[k].mask == 0 {
+                continue;
+            }
+            let base = lay.inst_base[k] as usize;
+            if src[km] != src[cm] || old.1[k].mask == 0 {
+                v[base..base + lay.caps[k] as usize].fill(15);
+                if o.timing {
+                    eprintln!("  own points of {}: all {}", j.objects[oi].name, lay.caps[k]);
+                }
+                continue;
+            }
+            let (a, b) = (&sc.meshes[km], &sc.meshes[cm]);
+            let (ma, mb) = (&old.2[oi].matrix, &new.2[oi].matrix);
+            let moved: Vec<bool> = a.pos.iter().zip(&b.pos).map(|(p, q)| xf_point(ma, Vec3::from(*p)).distance(xf_point(mb, Vec3::from(*q))) > 1e-5).collect();
+            let mut own: Vec<u32> = Vec::new();
+            for (t, c) in a.idx.chunks_exact(3).enumerate() {
+                if c.iter().any(|&i| moved[i as usize]) {
+                    tri_points(&lay, &gm, idx, lay.inst_base[k], km, t, &mut own);
+                }
+            }
+            own.iter().for_each(|&p| v[p as usize] = 15);
+        }
+        par_each(&mut v, &|i, x| if nd[i] == 0 { *x = 0 });
+        (Change { both: abt, blas: dblas, lo: tp.lo, hi: tp.hi, bits: v, whole: false }, ms)
+    };
     // A second base beside the key stage. A shot whose glow is another than at the key stage for a while computed ALL light at each anchor of that while, though only a fan turned: every
     // stage was worked out from the key stage. Now the key stage with that glow is computed once, and what else moves is a local update of it (`steps`).
     struct Base { sig: Vec<u8>, hot: Option<Hot>, later: Option<Option<Hot>>, saved: Vec<(Buf, usize, Vec<Buf>)>, need: Vec<(usize, Vec<u8>)>, filled: bool, rep: Vec<Vec<[u16; 4]>>, rep_slot: Vec<Vec<[u16; 4]>> }
@@ -1238,6 +1360,42 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             sig.extend_from_slice(bytemuck::cast_slice(&fs.gl_cache));
         }
         CacheStage { all_change, changed, changed_same_mats, changed_reach, attached, cgi, cdescs, geo_sig, sig }
+    };
+
+    // the lamps differ in their strength at most (and one without a shadow, whose light pass 0 adds to the sky's, not even in that)
+    let lamps_stand = |a: &[GLight], b: &[GLight]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| { let (mut a, mut b) = (*a, *b); if a.p[2] <= 0.5 { for l in [&mut a, &mut b] { l.rad = [0.0; 4]; l.p[3] = 0.0; } } bytemuck::bytes_of(&a) == bytemuck::bytes_of(&b) });
+    // what differs between two stages as the light cache sees them: the things, whether their materials are the same, and how far it can matter (as in `cache_stage`)
+    type SeenStage<'a> = (&'a [GInst], &'a [InstDesc], &'a [ObjState], &'a [u32], &'a FrameSet);
+    // (a thing whose materials alone differ is left out and only counted: they change step by step, which the mix follows; plaster that spreads over a wall reached all that is seen)
+    let told = std::cell::RefCell::new(None::<usize>);
+    let differ_between = |a: SeenStage, b: SeenStage| -> (Vec<usize>, Vec<bool>, f32, usize) {
+        let mats = |x: &SeenStage, k: usize| -> Vec<u8> {
+            let g = &x.0[k];
+            x.3[g.mat_off as usize..(g.mat_off + (g.mat_count & 0x1fff_ffff)) as usize].iter().flat_map(|&m| {
+                let mut v = bytemuck::bytes_of(&x.4.mats_cache[m as usize]).to_vec();
+                if let Some(g) = graphs.as_ref().and_then(|g| g.materials.get(m as usize)) { v.extend_from_slice(bytemuck::cast_slice(&x.4.params_cache[g.param_offset as usize..(g.param_offset + g.param_count) as usize])); }
+                v
+            }).collect()
+        };
+        let (mut changed, mut same, mut reach, mut left) = (vec![], vec![], 0.1f32, 0);
+        for (k, &oi) in inst_objs.iter().enumerate().filter(|(k, oi)| dynamic[**oi] && a.1[*k].mask | b.1[*k].mask != 0) {
+            let alike = mats(&a, k) == mats(&b, k);
+            let (g, h) = (&a.0[k], &b.0[k]);
+            // (nor one that grows, another mesh in picture after picture: its own points are computed anyway, and what it does to the rest is mixed as before)
+            // (only a big one: a hose that comes to a halt with other meshes turned points of a foil beside it dark or not a picture too late, whole triangles in the foil)
+            let grows = src[g.mesh as usize] != src[h.mesh as usize] && lay.caps[k] as f32 > env_f("REEVEE_GROWS", 50_000.0);
+            if grows && !told.borrow_mut().replace(k).is_some_and(|x| x == k) { eprintln!("--local-mix: {} has another mesh in every picture and {} light points: taken as growing, what it does to the light round it is mixed", j.objects[oi].name, lay.caps[k]); }
+            if a.1[k].mask == b.1[k].mask && g.m == h.m && (g.mesh == h.mesh || grows) { left += ((!alike || grows) && (a.1[k].mask | b.1[k].mask) & (8 | 32) != 0) as usize; continue; }
+            let glows = [a, b].iter().any(|x| x.2[oi].mats.iter().flatten().any(|&m| x.4.mats_cache[m].emission[..3].iter().any(|&e| e > 0.0) || x.4.mats_cache[m].slot_em >= 0));
+            let moved = if alike && a.1[k].mask == b.1[k].mask && src[g.mesh as usize] == src[h.mesh as usize] {
+                let (p, q) = (&sc.meshes[g.mesh as usize].pos, &sc.meshes[h.mesh as usize].pos);
+                p.iter().zip(q).map(|(p, q)| xf_point(&a.2[oi].matrix, Vec3::from(*p)).distance(xf_point(&b.2[oi].matrix, Vec3::from(*q)))).fold(0f32, f32::max)
+            } else { f32::MAX };
+            reach = reach.max(if glows || moved == f32::MAX { 1e20 } else { moved * REACH });
+            changed.push(k);
+            same.push(alike);
+        }
+        (changed, same, reach, left)
     };
 
     // ---- Which stages' caches a frame needs. While something changes from frame to frame (a fade, a window gliding in, a
@@ -1359,10 +1517,11 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         // foam, tape): the light around it is mixed, and all its own points are computed in every frame (GROWN_MAX of them at most). Before, each
         // such frame was an anchor: mixing its own points, which are others in every frame, had put X01's tape off by up to 28 levels
         let grows = env_f("REEVEE_GROW_MIX", 1.0) > 0.0 && coarse != 0;
+        let grown_max = if o.grow_max > 0 { o.grow_max } else { GROWN_MAX };
         let swap = |i: usize| (0..sigs[i].2.len()).any(|k| {
             let at = |q: usize| sigs[q].2[k];
             let (a, b) = (at(i), at(i + 1));
-            a != b && (!grows || a == 0 || b == 0 || lay.caps[k] > GROWN_MAX || !((i > 0 && at(i - 1) != 0 && at(i - 1) != a) || (i + 2 < sigs.len() && at(i + 2) != 0 && at(i + 2) != b)))
+            a != b && (!grows || a == 0 || b == 0 || lay.caps[k] > grown_max || !((i > 0 && at(i - 1) != 0 && at(i - 1) != a) || (i + 2 < sigs.len() && at(i + 2) != 0 && at(i + 2) != b)))
         });
         // Frames between which only the strengths change stand apart from the others
         let dims_only = |i: usize| lum[i].0 == lum[i + 1].0 && lum[i].1 != lum[i + 1].1;
@@ -1397,7 +1556,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     (p.min(q), p.max(q))
                 };
                 let mut t = s;
-                while t < e && { let (p, q) = ends(t + 1); (s..=t + 1).all(|f| between(p, f, q).1 < 0.01) } {
+                while t < e && { let (p, q) = ends(t + 1); (s..=t + 1).all(|f| between(p, f, q).1 < o.lamp_mix) } {
                     t += 1;
                 }
                 let (p, q) = ends(t);
@@ -1439,7 +1598,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         }
                         // no reason for light everywhere; `all_seen` weighs them picture by picture. But where a lamp's strength changes close by, `apart` finds nothing
                         // (it cannot tell a lamp's change from a shadow's), so what is too small for `all_seen` would keep a stale shadow: there it asks as before
-                        let quiet = o.move_mix > 0.0 && { let (a, b) = (f.saturating_sub(every).max(i), (f + every).min(e)); (a..b).all(|k| lum[k].1 == lum[k + 1].1) };
+                        let quiet = o.move_mix > 0.0 && (o.local_mix || { let (a, b) = (f.saturating_sub(every).max(i), (f + every).min(e)); (a..b).all(|k| lum[k].1 == lum[k + 1].1) }); // (--local-mix asks the rays themselves, lamps or not)
                         if let Some(w) = way.get(oi) {
                             if d.iter().zip(w).map(|(a, b)| a.dot(*b)).sum::<f32>() >= 0.0 {
                                 continue;
@@ -1482,7 +1641,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 while a < e && lum[i..=e].iter().any(|l| l.1 != lum[i].1) {
                     let b = (a + 1..=e).find(|&q| is_anchor[q]).unwrap();
                     match (a + 1..b).map(|f| (between(a, f, b).1, f)).max_by(|x, y| x.0.total_cmp(&y.0)) {
-                        Some((d, f)) if d >= 0.01 => is_anchor[f] = true,
+                        Some((d, f)) if d >= o.lamp_mix => is_anchor[f] = true,
                         _ => a = b,
                     }
                 }
@@ -2006,12 +2165,16 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 // (what makes all light new; and the stage's glow, if the rest of what changes only moves)
                 let glow_of = |go_on: &[usize], cs: &CacheStage, state: &[ObjState], fs: &FrameSet, gi: &[GInst], descs: &[InstDesc], imats: &[u32]| -> (Vec<usize>, Option<Vec<u8>>) {
                     let lit: Vec<usize> = cs.changed.iter().copied().filter(|&k| bright(k, state, fs, descs)).collect();
-                    if cs.all_change || lit.is_empty() {
+                    // (other lamps or another sun than at the key stage, as long as it stands so for several anchors, is a base of its own too: after the last lamp of a walk through the house
+                    // had come on, all light was computed anew at each of 40 anchors though only three people moved)
+                    if !cs.all_change && lit.is_empty() || cs.all_change && !o.local_mix {
                         return (lit, None);
                     }
+                    let lamps: Vec<u8> = if cs.all_change { [&b"lamps"[..], bytemuck::bytes_of(&fs.sun_irr), bytemuck::bytes_of(&fs.sun_dir), bytemuck::cast_slice(&fs.gl_cache)].concat() } else { vec![] };
+                    if lit.is_empty() { return (lit, Some(lamps)); }
                     // (with whatever has another material than at the key stage, a dim glow beside the bright ones, and what only comes or goes: all but the things that move on)
                     let lit: Vec<usize> = cs.changed.iter().zip(&cs.changed_same_mats).filter(|(k, same)| !**same || lit.contains(k) || !go_on.contains(k)).map(|x| *x.0).collect();
-                    let mut v = Vec::new();
+                    let mut v = lamps;
                     for &k in &lit {
                         v.extend_from_slice(&(k as u32).to_le_bytes());
                         v.extend_from_slice(bytemuck::bytes_of(&gi[k]));
@@ -2026,7 +2189,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     }
                     (lit, Some(v))
                 };
-                let two_bases = glow_moves && nslots == 0 && coarse != 0 && !o.cache_full && !debug("no-idle");
+                let two_bases = (glow_moves || o.local_mix) && nslots == 0 && coarse != 0 && !o.cache_full && !debug("no-idle");
                 if two_bases && glow_stages.is_none() {
                     // (from the whole shot's anchors, so that a picture does not hang on which others are rendered)
                     let mut at: Vec<usize> = plan.values().flat_map(|p| [p.0, p.1]).collect();
@@ -2183,120 +2346,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         } else if let Some((_, b)) = touch_memo.as_ref().filter(|(g, _)| *g == geo_sig) {
                             Some(b.clone())
                         } else {
-                            let ind = MASK_IND;
-                            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-                            let (mut any_tr, mut any_mat) = (false, false);
-                            let mut od: Vec<InstDesc> = Vec::new();
-                            let mut nd: Vec<InstDesc> = Vec::new();
-                            let mut rest = cdescs.clone();
-                            let (mut didx, mut dplan): (Vec<u32>, Vec<Vec<(usize, usize, usize)>>) = (Vec::new(), Vec::new());
-                            for (ci, &k) in changed.iter().enumerate() {
-                                let oi = inst_objs[k];
-                                rest[k].mask = 0;
-                                // only the triangles that are in one of the two stages and not in the other (a wall whose
-                                // reveal moves, a tape being laid); all of them when the material or the visibility changed
-                                let sides = [(key_gi[k].mesh as usize, &key_state[oi].matrix), (gi[k].mesh as usize, &state[oi].matrix)];
-                                let keys: Vec<Vec<[[u32; 3]; 3]>> = if changed_same_mats[ci] && key_descs[k].mask == descs[k].mask { sides.iter().map(|&(mi, m)| tri_keys(&sc.meshes[mi], m)).collect() } else { vec![vec![], vec![]] };
-                                let sets: Vec<std::collections::HashSet<&[[u32; 3]; 3]>> = keys.iter().map(|v| v.iter().collect()).collect();
-                                for (side, (src_d, out)) in [(&key_descs[k], &mut od), (&descs[k], &mut nd)].into_iter().enumerate() {
-                                    let mut d = *src_d;
-                                    let (mi, m) = sides[side];
-                                    let io = didx.len();
-                                    if d.mask != 0 {
-                                        let ms = &sc.meshes[mi];
-                                        for (t, c) in ms.idx.chunks_exact(3).enumerate() {
-                                            if keys[side].get(t).is_some_and(|x| sets[1 - side].contains(x)) {
-                                                continue;
-                                            }
-                                            didx.extend_from_slice(c);
-                                            for &i in c {
-                                                let q = xf_point(m, Vec3::from(ms.pos[i as usize]));
-                                                lo = lo.min(q);
-                                                hi = hi.max(q);
-                                            }
-                                        }
-                                    }
-                                    let nt = (didx.len() - io) / 3;
-                                    if nt == 0 {
-                                        d.mask = 0;
-                                    }
-                                    d.as_index = dplan.len() as u32;
-                                    dplan.push(vec![(gm[mi].vtx_off as usize, io, nt)]);
-                                    any_tr |= d.mask & (8 | 32) != 0;
-                                    if !changed_same_mats[ci] && d.mask & ind != 0 {
-                                        d.mask |= 64;
-                                        any_mat = true;
-                                    }
-                                    out.push(d);
-                                }
-                            }
-                            let (rt, rtb, rgo) = make_tlas(&rest);
-                            if didx.is_empty() {
-                                didx.extend([0, 0, 0]);
-                                dplan[0] = vec![(0, 0, 1)]; // (all hidden; the masks are 0)
-                            }
-                            let (dblas, _) = gpu.build_blas_groups(&b_pos, &gpu.buffer_from(&didx), &dplan, false);
-                            let ot = gpu.build_tlas(&dblas, &gpu.buffer_from(&od), od.len());
-                            let nt = gpu.build_tlas(&dblas, &gpu.buffer_from(&nd), nd.len());
-                            // both states together: one ray through it tells that most rays meet no change at all
-                            let bd: Vec<InstDesc> = od.iter().chain(&nd).copied().collect();
-                            let abt = gpu.build_tlas(&dblas, &gpu.buffer_from(&bd), bd.len());
-                            let tp = TouchP { lo: (lo - Vec3::splat(1e-3)).extend(changed_reach.iter().copied().fold(0f32, f32::max)).into(), hi: (hi + Vec3::splat(1e-3)).extend(0.0).into(), k0: o.cache_rays, k1: (o.cache_rays / 2).max(16), any_tr: any_tr as u32, any_mat: any_mat as u32 };
-                            let fr = Frame { flags: cflags, sun_irr: fs.sun_irr, sun_dir: fs.sun_dir, near_max: 0.25, nlights: nl, hot: hot.get(), npoints: total as u32, coarse, last: npass as u32 - 1, ..Default::default() };
-                            let bout = gpu.buffer(total);
-                            let nd = need.borrow();
-                            let nd: &[u8] = &nd;
-                            let list = par_pick(total, &|i| nd[i] != 0);
-                            let bl = gpu.buffer_from(&list);
-                            let tblas: Vec<Accel> = all_blas.iter().chain(&dblas).cloned().collect();
-                            let mut start = 0;
-                            while start < list.len() {
-                                let end = (start + (1 << 21)).min(list.len());
-                                let range = [start as u32, end as u32];
-                                let cmd = gpu.queue.commandBuffer().unwrap();
-                                let lights_now = b_lights_cache.borrow().clone();
-                                let bound = gpu::Bound {
-                                    tlas: &rt,
-                                    blas: &tblas,
-                                    textures: &[],
-                                    buffers: vec![(1, &b_pos), (2, &b_nrm), (4, &b_idx), (6, &b_gm), (7, &cbi), (11, &b_ctri), (12, &pbuf[0]), (17, &b_pts), (18, &bout), (20, &rtb), (21, &rgo), (22, &lights_now), (27, &bl)],
-                                    bytes: vec![(13, bytemuck::bytes_of(&fr)), (14, bytemuck::bytes_of(&tp)), (19, bytemuck::bytes_of(&range))],
-                                    tex_slots: vec![],
-                                };
-                                gpu::encode_with(&cmd, &gpu.touch, &bound, &[(15, &ot), (16, &nt), (3, &abt)], MTLSize { width: end - start, height: 1, depth: 1 }, MTLSize { width: 64, height: 1, depth: 1 });
-                                crate::prof::run(&cmd, "compute");
-                                touch_ms += gpu::gpu_ms(&cmd);
-                                start = end;
-                            }
-                            let mut v = Gpu::read::<u8>(&bout, total).to_vec();
-                            // the changed objects' own points, where their surface moved (or is another mesh)
-                            for &k in &changed {
-                                let oi = inst_objs[k];
-                                let (km, cm) = (key_mesh[k], gi[k].mesh as usize);
-                                if descs[k].mask == 0 {
-                                    continue;
-                                }
-                                let base = lay.inst_base[k] as usize;
-                                if src[km] != src[cm] || key_descs[k].mask == 0 {
-                                    v[base..base + lay.caps[k] as usize].fill(15);
-                                    if o.timing {
-                                        eprintln!("  own points of {}: all {}", j.objects[oi].name, lay.caps[k]);
-                                    }
-                                    continue;
-                                }
-                                let (a, b) = (&sc.meshes[km], &sc.meshes[cm]);
-                                let (ma, mb) = (&key_state[oi].matrix, &state[oi].matrix);
-                                let moved: Vec<bool> = a.pos.iter().zip(&b.pos).map(|(p, q)| xf_point(ma, Vec3::from(*p)).distance(xf_point(mb, Vec3::from(*q))) > 1e-5).collect();
-                                let mut own: Vec<u32> = Vec::new();
-                                for (t, c) in a.idx.chunks_exact(3).enumerate() {
-                                    if c.iter().any(|&i| moved[i as usize]) {
-                                        tri_points(&lay, &gm, idx, lay.inst_base[k], km, t, &mut own);
-                                    }
-                                }
-                                own.iter().for_each(|&p| v[p as usize] = 15);
-                            }
-                            par_each(&mut v, &|i, x| if nd[i] == 0 { *x = 0 });
-                            let v = std::rc::Rc::new(Change { both: abt, blas: dblas, lo: tp.lo, hi: tp.hi, bits: v });
+                            let (v, ms) = touch_of((&key_gi, &key_descs, &key_state), (gi, descs, state), &cdescs, &cbi, &changed, &changed_same_mats, changed_reach.iter().copied().fold(0f32, f32::max), fs, (0.0, 1, &[]));
+                            touch_ms += ms;
+                            let v = std::rc::Rc::new(v);
                             touch_memo = Some((geo_sig.clone(), v.clone()));
                             Some(v)
                         };
@@ -2334,7 +2386,18 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         if anew {
                             let list = { let nd = need.borrow(); let nd: &[u8] = &nd; par_pick(total, &|i| nd[i] != 0) };
                             let bs = save(&list, &mut saved);
-                            run(&bs, list.len(), 0..1);
+                            // where the sun stands still and the lamps do but for their strength, pass 0 keeps the sky's light of the key stage wherever nothing moved
+                            if o.local_mix && coarse != 0 && matches!(step, Step::Whole) && !changed.is_empty() && fs.sun_irr == key_fs.sun_irr && fs.sun_dir == key_fs.sun_dir && lamps_stand(&fs.gl_cache, &key_fs.gl_cache) {
+                                let (mut c, t) = touch_of((&key_gi, &key_descs, &key_state), (gi, descs, state), &cdescs, &cbi, &changed, &changed_same_mats, changed_reach.iter().copied().fold(0f32, f32::max), fs, (0.0, 1, &[]));
+                                c.whole = true;
+                                touch_ms += t;
+                                cache_ms_this += t;
+                                let p0 = run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, list.len())), 0..1, fs.sun_irr, fs.sun_dir, nl, Some(&c), true)[0];
+                                cache_ms_this += p0;
+                                cache_note.push_str(&format!(" (the sky's light kept at {} of {} points: test {t:.0} ms, pass 0 {p0:.0} ms)", list.iter().filter(|&&i| c.bits[i as usize] & 25 == 0).count(), list.len()));
+                            } else {
+                                run(&bs, list.len(), 0..1);
+                            }
                             let (h, new) = find_hot(false, &cgi, &cdescs, fs, imats, &mut |l| if !l.is_empty() { let b = save(l, &mut saved); run(&b, l.len(), 0..1) });
                             set_hot(h.as_ref());
                             own_need.extend(new.iter().map(|&i| (i as usize, vec![0u8])));
@@ -2649,19 +2712,57 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                     // a board that falls past a wall shades it in this picture and at neither end (`list` does not know: the ends agree). Where that much moves, all that is seen is
                     // computed for this picture, and the inside of a gap that has just opened with it (what lies beside what is seen, `need`)
                     // (a fading lamp is no reason to leave it out; what the light around lacks is added below. The mix then goes by the lamp's way, not by the time)
+                    let mut much = false; // (so much moves that the picture is drawn in full too)
                     let all_seen = o.move_mix > 0.0 && coarse != 0 && {
                         let (a, b) = (&sc.tracks[ta], &sc.tracks[tb2]);
                         let (d, way) = mix_fault(&poses(a)?, &poses(&sc.tracks[ti])?, &poses(b)?, how_far.unwrap_or((f - a.frame) as f32 / (b.frame - a.frame).max(1) as f32), &sc.tracks[ti].camera);
                         if o.timing { eprintln!("  moves between {} and {}: {d:.4} off the way, {way:.4} of the picture", a.frame, b.frame); }
-                        d + 0.25 * way > if how_far.is_some() { 0.02 * o.move_mix } else { o.move_mix } // (beside a fading lamp `apart` names nothing, not even the places where the two ends differ: a fiftieth is enough there)
+                        much = d + 0.25 * way > if how_far.is_some() { 0.02 * o.move_mix } else { 0.5 * o.move_mix };
+                        let much_as_before = d + 0.25 * way > if how_far.is_some() { 0.02 * o.move_mix } else { o.move_mix };
+                        if !o.local_mix { much = much_as_before; }
+                        d + 0.25 * way > if how_far.is_some() { 0.02 * o.move_mix } else if o.local_mix { 0.1 * o.move_mix } else { o.move_mix } // (beside a fading lamp `apart` names nothing, not even the places where the two ends differ: a fiftieth is enough there)
                     };
-                    own_light = all_seen;
-                    if all_seen { list = (0..total as u32).collect(); }
+                    own_light = all_seen && much;
+                    // of all that is seen only what a moving thing reaches differently here than at one of the two ends (its own rays, `cache_touch`); the rest is as right mixed
+                    let mut reached: Option<Change> = None;
+                    if all_seen && o.local_mix {
+                        let hot_here = hot_key.borrow();
+                        set_hot(second.as_ref().map_or(hot_here.as_ref(), |b| b.hot.as_ref()).filter(|h| (0..h.objs.len()).all(|k| !h.objs[k] || (gi[k].m == key_gi[k].m && gi[k].mesh == key_gi[k].mesh && descs[k].mask == key_descs[k].mask))));
+                        if !fs.gl_cache.is_empty() { Gpu::write(&b_lights_cache.borrow(), &fs.gl_cache); }
+                        let here = cache_stage(&state, &fs, &gi, &descs, &imats);
+                        let cbi = gpu.buffer_from(&here.cgi);
+                        let before = list.clone();
+                        let lamp_alone_not = env_f("REEVEE_LAMP_BIT", 0.0) == 0.0; // (read once: asked at every point it took half a second a picture)
+                        let want_need = (env_f("REEVEE_NEED", npass as f32) as usize).clamp(1, npass);
+                        for &(end, st) in &[(ta, &sa), (tb2, &sb)] {
+                            let fe = frame_set(&sc.tracks[end])?;
+                            let (ge, de, me) = instances(st, &fe);
+                            let there = cache_stage(st, &fe, &ge, &de, &me);
+                            let (changed, same, reach, left) = differ_between((&there.cgi, &there.cdescs, st, &me, &fe), (&here.cgi, &here.cdescs, &state, &imats, &fs));
+                            if changed.is_empty() { reached = None; continue; }
+                            let (mut c, t) = touch_of((&there.cgi, &there.cdescs, st), (&here.cgi, &here.cdescs, &state), &here.cdescs, &cbi, &changed, &same, reach, &fs, (env_f("REEVEE_LEAST", 0.01), want_need as u8, &grown));
+                            let all_bits = c.bits.clone();
+                            if lamp_alone_not { c.bits[..].iter_mut().for_each(|b| if *b & 0b1011 == 0 { *b = 0 }) } // (the sun or a lamp alone: the picture traces those itself)
+                            ms += t;
+                            let nd = need.borrow();
+                            let nd: &[u8] = &nd;
+                            if o.timing { eprintln!("  reached from {}: {} things, {} points, {} of them seen, {t:.0} ms", sc.tracks[end].frame, changed.len(), par_pick(total, &|i| c.bits[i] != 0).len(), par_pick(total, &|i| c.bits[i] != 0 && nd[i] as usize >= want_need).len()); }
+                            list.extend(par_pick(total, &|i| c.bits[i] != 0 && nd[i] as usize >= want_need));
+                            // (review of b16: a point listed for another reason gets its lamps' shadows and strengths of this picture too, not the later anchor's)
+                            c.bits = all_bits;
+                            c.whole = bytemuck::cast_slice::<GLight, u8>(&fe.gl_cache) != bytemuck::cast_slice::<GLight, u8>(&fs.gl_cache);
+                            reached = Some(c).filter(|_| left == 0 && lamps_stand(&fe.gl_cache, &fs.gl_cache)); // (the later anchor's: it is the loaded one, so pass 0 may keep what did not change since)
+                        }
+                        // (what is computed for another reason gets all of its light anew)
+                        if let Some(c) = &mut reached { before.iter().for_each(|&i| c.bits[i as usize] = 31); grown.iter().for_each(|&k| c.bits[slot_of(k)].fill(31)); }
+                        list.sort_unstable();
+                        list.dedup();
+                    } else if all_seen { list = (0..total as u32).collect(); }
                     if coarse != 0 {
                         let pts: &[[u32; 4]] = Gpu::read(&b_pts, total);
                         // (what no camera sees may stay a mix; but not close to a seen point, it would lend the later anchor's light)
                         let nd = need.borrow();
-                        list.retain(|&i| if all_seen { nd[i as usize] as usize >= npass } else { pts[i as usize][0] & (PT_SEEN | PT_NEAR) != 0 && nd[i as usize] != 0 });
+                        list.retain(|&i| if all_seen && !o.local_mix { nd[i as usize] as usize >= npass } else { pts[i as usize][0] & (PT_SEEN | PT_NEAR) != 0 && nd[i as usize] != 0 });
                     }
                     let mut nf = list.len();
                     if nf > 0 || !grown.is_empty() {
@@ -2707,7 +2808,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         // (what is computed for a few points alone: with the key stage's small bright surfaces, if they stand still)
                         let hot_here = hot_key.borrow();
                         set_hot(second.as_ref().map_or(hot_here.as_ref(), |b| b.hot.as_ref()).filter(|h| (0..h.objs.len()).all(|k| !h.objs[k] || (gi[k].m == key_gi[k].m && gi[k].mesh == key_gi[k].mesh && descs[k].mask == key_descs[k].mask))));
-                        let some = |ps| run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, nf)), ps, fs.sun_irr, fs.sun_dir, fs.gl_cache.len() as u32, None, false);
+                        let some = |ps| run_passes(&ct, &cbi, &bim, &ctb, &cgo, Some((&bs, nf)), ps, fs.sun_irr, fs.sun_dir, fs.gl_cache.len() as u32, reached.as_ref(), false);
                         // (beside a glow the later bounces here still aim at what is bright at first, as only an anchor looks for what is bright by then; with --later-rays 2 a wall was 9 levels off)
                         whole_later_rays.set(second.as_ref().map_or(hot_here.as_ref(), |b| b.hot.as_ref()).is_some_and(|h| h.glows));
                         if how_far.is_some() && npass > 1 {

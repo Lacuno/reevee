@@ -1,5 +1,21 @@
 # Changes
 
+## Unreleased (branch `dev`)
+
+**New, off unless you ask for it**
+- `--local-mix 1`, together with `--move-mix`: in the frames between two light steps only the points whose own rays meet something that moved are computed, no longer everything the camera sees.
+- `--grow-max 2000000`: a thing that grows from frame to frame (a floor being poured, a wall being plastered) no longer asks for new light in the whole scene.
+- `--lamp-mix 0.05`: a lamp that is being turned up or down may lie a little further off the straight way between two light steps before the light is computed anew.
+- Try them together with the switches from 0.1.3:
+  `--later-rays 2 --bright-places 256 --move-mix 0.01 --local-mix 1 --grow-max 2000000 --lamp-mix 0.05`
+- In three slow shots of a house film (2560x1440, 16 samples, M3 Max, one run each) the whole shot took 270 s instead of 349, 249 instead of 343 and 400 instead of 508.
+  These were among the slowest shots of that film. Shots without such movement take as long as before.
+- The price: the pictures differ from the ones without these three switches by 0.13 to 0.21 levels of 255 on average, by about 3 in the worst block of 16x16 pixels.
+
+**Not tested yet:** the Blender add-on (it does not use these switches), upright pictures, glass with large movement.
+
+Without these switches every picture should stay as in 0.1.3.
+
 ## 0.1.3
 
 **New, off unless you ask for it**

@@ -129,7 +129,18 @@ inline float3 cell_spot(instance_acceleration_structure as, thread CellSpots& c,
     return (c.plus & bit) != 0u ? c.P + v : (c.minus & bit) != 0u ? c.P - v : c.P;
 }
 
-struct PlaceCam { float4 eye, x, y, z; };   // the camera's place and axes; eye.w = pixels per radian, x.w and y.w = the half picture's tangents
+// one of the shot's cameras (`Window::place_cam` in src/geometry.rs, the one place that reads lens and shift). Ask it only through the two functions below.
+struct PlaceCam { float4 eye, x, y, z, win; };   // its place and axes; eye.w = pixels per radian, x.w and y.w = the half picture's tangents; win: the shifted middle's tangents, and how much a margin grows by them
+// the ray through q (-1 .. 1, y down) of its picture; `more`: of a picture so many times as large
+inline float3 cam_ray(PlaceCam C, float2 q, float more) {
+    float3 mid = C.z.xyz + C.x.xyz * C.win.x + C.y.xyz * C.win.y;
+    return normalize(mid + C.x.xyz * (q.x * C.x.w * more) - C.y.xyz * (q.y * C.y.w * more));
+}
+// does the picture show the place v (from the eye), or anything up to m beside it?
+inline bool cam_shows(PlaceCam C, float3 v, float m) {
+    float z = dot(v, C.z.xyz); float3 x = C.x.xyz - C.z.xyz * C.win.x, y = C.y.xyz - C.z.xyz * C.win.y;
+    return !(z < -m || abs(dot(v, x)) > max(z, 0.0f) * C.x.w + m * C.win.z || abs(dot(v, y)) > max(z, 0.0f) * C.y.w + m * C.win.w);
+}
 #define CLOSE_PX 16.0f
 #define CLOSE_RAYS(pass) ((pass) == 0u ? 4u : (pass) == 1u ? 2u : 1u)      // (four in pass 1: +9 % time in one shot; more in the later bounces showed nothing)
 inline bool cell_close(instance_acceleration_structure as, GInst I, GMesh M, uint4 pt, device const packed_float3* pos, device const uint* idx, constant PlaceCam* cams, uint ncams) {
@@ -151,10 +162,10 @@ inline bool cell_close(instance_acceleration_structure as, GInst I, GMesh M, uin
     if (!all(isfinite(n))) return false;
     for (uint c = 0; c < ncams; ++c) {
         float3 v = p0 - cams[c].eye.xyz;
-        float z = dot(v, cams[c].z.xyz), d = length(v);
+        float d = length(v);
         if (d > cell * cams[c].eye.w / CLOSE_PX || d < 1e-3f) continue;
         float m = 2.0f * cell;            // a cell reaches into the picture from outside
-        if (z < -m || abs(dot(v, cams[c].x.xyz)) > max(z, 0.0f) * cams[c].x.w + m || abs(dot(v, cams[c].y.xyz)) > max(z, 0.0f) * cams[c].y.w + m) continue;
+        if (!cam_shows(cams[c], v, m)) continue;
         // seen from there, or one of its neighbours is (the point itself may stand in a wall): the ray may end one cell early
         float3 dir = v / d;
         Isect it; it.assume_geometry_type(geometry_type::triangle); it.force_opacity(forced_opacity::opaque); it.accept_any_intersection(true);

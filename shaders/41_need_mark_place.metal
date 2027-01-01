@@ -60,8 +60,8 @@ kernel void cache_need(uint gid [[thread_position_in_grid]],
         Isect it; it.assume_geometry_type(geometry_type::triangle); it.force_opacity(forced_opacity::opaque); it.accept_any_intersection(true);
         for (uint c = 0; c < F.nrays; ++c) {
             PlaceCam C = cams[c * F.split];
-            float3 v = P - C.eye.xyz; float z = dot(v, C.z.xyz), d = length(v);
-            if (z < -m || d < 1e-3f || abs(dot(v, C.x.xyz)) > max(z, 0.0f) * C.x.w + m || abs(dot(v, C.y.xyz)) > max(z, 0.0f) * C.y.w + m || (mesh[I.mesh].cache_two_sided && dot(v, Ng) > 0.1f * d)) continue;
+            float3 v = P - C.eye.xyz; float d = length(v);
+            if (d < 1e-3f || !cam_shows(C, v, m) || (mesh[I.mesh].cache_two_sided && dot(v, Ng) > 0.1f * d)) continue;
             if (it.intersect(ray(C.eye.xyz, v / d, F.clip_start, d - min(m, 0.5f * d)), as, M_CAM_OPAQUE).type == intersection_type::none) { need[gid] = 1; return; }
         }
         return;
@@ -118,10 +118,10 @@ kernel void cache_mark(uint gid [[thread_position_in_grid]],
     PlaceCam C = cams[c];
     float2 j = fract(float2(0.5f) + float2(0.7548776662f, 0.5698402910f) * float(c));      // another place in the pixel for each camera
     float2 q = (float2(p % M.w, p / M.w) + j) / float2(M.w, M.h) * 2.0f - 1.0f;
-    float3 o = C.eye.xyz, d = normalize(C.z.xyz + C.x.xyz * (q.x * C.x.w * 1.01f) - C.y.xyz * (q.y * C.y.w * 1.01f));
+    float3 o = C.eye.xyz, d = cam_ray(C, q, 1.01f);
     float tmin = F.clip_start; float T = 1.0f;
     // (seen + npoints: ... in cells over SMALL_PX wide, `far` metres of ray away; px = pixels per radian of the picture)
-    float px = float(M.pad) * 0.5f / C.x.w;
+    float px = C.eye.w;
     #define MARK(met, dir, far) { Hit hm = lit_face(as, S, met, dir); Corners k = cache_corners(S, hm.inst, hm.prim, hm.bary, hm.front); for (int c = 0; c < 3; ++c) seen[k.k[c]] = 1; \
         GInst I = inst[hm.inst]; GMesh m = mesh[I.mesh]; uint ib = m.idx_off + hm.prim * 3; float3 v0 = pos[m.vtx_off + idx[ib]]; \
         float3 cr = cross(xf_dir(I, float3(pos[m.vtx_off + idx[ib + 1]]) - v0), xf_dir(I, float3(pos[m.vtx_off + idx[ib + 2]]) - v0)); \
@@ -183,7 +183,28 @@ kernel void cache_mark(uint gid [[thread_position_in_grid]],
     #undef MARK
     #undef USED
 }
-// Where a grid point stands. The grid of a big face runs on into what stands on it (the ceiling's edge lies 15 mm
+// does what a picture shows have light points of its own? A ray through every step-th pixel, with the very camera the picture is drawn with (not with the list of the shot's cameras,
+// from which `cache_mark` chose the points: a fault there would hide itself). Out: the three points of the cell it meets and their weights, 10 bits each; render.rs knows what was computed for them.
+// 0xffffffff: it meets nothing, or something first that may let the view through (glass, leaves). No material is asked: with the scene's materials in it this kernel took a second and more to compile.
+kernel void cache_unlit(uint2 gid [[thread_position_in_grid]],
+                        instance_acceleration_structure as [[buffer(0)]],
+                        device const packed_float3* pos [[buffer(1)]], device const packed_float3* nrm [[buffer(2)]], device const uint* idx [[buffer(4)]], device const ushort* tmat [[buffer(5)]],
+                        device const GMesh* mesh [[buffer(6)]], device const GInst* inst [[buffer(7)]], device const uint2* ctri [[buffer(11)]],
+                        constant SampleP& sp [[buffer(12)]], constant Frame& F [[buffer(13)]], constant uint2& M [[buffer(14)]], device uint4* out [[buffer(18)]],
+                        device const uint* tbase [[buffer(20)]], device const uint* gobj [[buffer(21)]]) {
+    Scn S = { pos, nrm, nullptr, idx, tmat, mesh, inst, nullptr, nullptr, nullptr, ctri, nullptr, &F, tbase, gobj, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0u };
+    device uint4& to = out[gid.y * M.x + gid.x]; to = uint4(0xffffffffu);
+    float2 px = float2(gid * M.y) + 0.5f * float(M.y);
+    float3 o = sp.cam_pos.xyz, d = normalize(sp.cam_fwd.xyz + (px.x / float(F.width) - 0.5f) * sp.cam_x.xyz + (0.5f - px.y / float(F.height)) * sp.cam_y.xyz);
+    Isect it; it.assume_geometry_type(geometry_type::triangle); it.force_opacity(forced_opacity::opaque); it.accept_any_intersection(false);
+    Hit h, g;
+    if (!closest(it, as, S, o, d, F.clip_start, INFINITY, M_CAM_OPAQUE, h) || closest(it, as, S, o, d, F.clip_start, h.t, M_CAM_TRANSP, g)) return;
+    h = lit_face(as, S, h, d);
+    Corners q = cache_corners(S, h.inst, h.prim, h.bary, h.front);
+    uint3 w = uint3(float3(q.w[0], q.w[1], q.w[2]) * 1000.0f + 0.5f);
+    to = uint4(q.k[0], q.k[1], q.k[2], w.x | w.y << 10 | w.z << 20);
+}
+// where a grid point stands. The grid of a big face runs on into what stands on it (the ceiling's edge lies 15 mm
 // behind the wall's plaster, on the bricks), and such a point saw the dark or bright inside of the wall and
 // spread it over the visible cell beside it. So: from every point, short rays along the face to its neighbours in the grid.
 // A solid that is left and was not entered holds the point; it moves to where the ray comes out (at most one cell, in up

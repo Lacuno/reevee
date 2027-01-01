@@ -187,6 +187,10 @@ pub struct LightDesc {
     /// AREA: mirrors and shiny surfaces show the lamp itself (Blender: Ray Visibility > Glossy). Without the key: not shown.
     #[serde(default)]
     pub glossy: bool,
+    /// false: the lamp lights what it shines on, and that is all: its light is not thrown on by what it meets (Blender: a light's Max Bounces 0). For a small lamp that travels
+    /// with a thing: the stored light, which would have to be worked out anew for every place it comes to, then takes no notice of it.
+    #[serde(default = "yes")]
+    pub bounces: bool,
     /// SPOT: [spot_size (full cone angle, rad), spot_blend].
     #[serde(default)]
     pub spot: Option<Vec<f32>>,

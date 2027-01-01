@@ -217,8 +217,11 @@ class Export:
             far = max(min(60.0 * cd.ortho_scale, max(400.0, 8.0 * cd.ortho_scale)), 1.25 * deep) - deep
             back = M.copy()
             back.translation = M.translation + M.col[2].to_3d() * far
+            # (a shift moves such a camera's parallel rays sideways: so does the camera itself, and at every depth; the lens of the stand-in would do it only at one)
+            across, up = M.col[0].to_3d(), M.col[1].to_3d()
+            back.translation += (across * cd.shift_x + up * cd.shift_y) * cd.ortho_scale
             fit = cd.sensor_height if cd.sensor_fit == "VERTICAL" else cd.sensor_width
-            d.update(matrix=mat16(back), lens_mm=r6(fit * (far + deep) / cd.ortho_scale), clip_start=r6(far + cd.clip_start), clip_end=r6(far + cd.clip_end))
+            d.update(shift_x=0.0, shift_y=0.0, matrix=mat16(back), lens_mm=r6(fit * (far + deep) / cd.ortho_scale), clip_start=r6(far + cd.clip_start), clip_end=r6(far + cd.clip_end))
         elif cd.type != "PERSP":
             self.rep.note(f"camera {cam.name}", f"camera type {cd.type} is not supported: a normal lens is used")
         if cd.dof.use_dof and cd.type == "PERSP":
@@ -245,6 +248,10 @@ class Export:
             elif ld.node_tree.nodes:
                 self.rep.note(who, "a light with nodes shines evenly, without them")
         d = dict(name=ob.name, type=ld.type, color=[r6(x) for x in col], energy=r6(en), matrix=mat16(M), shadow=bool(ld.use_shadow), visible=True)
+        if getattr(getattr(ld, "cycles", None), "max_bounces", 1024) == 0:      # Light > Max Bounces 0: its light is not thrown on by what it meets
+            d["bounces"] = False
+            if ld.type == "SUN":
+                self.rep.note(who, "the sun's Max Bounces 0 is ignored: its light is thrown on")
         if ld.type == "SUN":
             d["angle"] = r6(ld.angle)
         elif ld.type == "AREA":

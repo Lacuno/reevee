@@ -222,7 +222,7 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
         crate::bend::find(&sc, &(0..j.materials.len()).map(|mi| graphs.as_ref().and_then(|g| g.materials.get(mi)).map_or(j.materials[mi].transmission > 0.0, |m| m.clear)).collect::<Vec<_>>())
     };
     crate::gpu::OWN.store(sc.tracks.iter().any(|t| !t.lights.is_empty()) && sc.tracks.iter().all(|t| t.materials.is_empty() && t.objects == sc.tracks[0].objects), std::sync::atomic::Ordering::SeqCst);
-    let gpu = Gpu::new(include_str!(concat!(env!("OUT_DIR"), "/reevee.metal")), graphs.as_ref().map(|g| format!("{}{}\n{}", g.defines, crate::graph::NODES_METAL, g.source)), fixed.map(|f| f.defines()), bend.is_some(), soft, lampsee)?;
+    let gpu = Gpu::new(include_str!(concat!(env!("OUT_DIR"), "/reevee.metal")), graphs.as_ref().map(|g| format!("{}{}\n{}", g.defines, crate::graph::NODES_METAL, g.source)), fixed.map(|f| f.defines()), bend.is_some(), soft, lampsee, j.lights.iter().any(|l| !l.bounces))?;
     let t1 = Instant::now();
     let mem = |what: &str| crate::book::line(what, &gpu.device);
     crate::book::watch(&gpu.device);
@@ -390,6 +390,7 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
     // sun irradiance = strength.
     let mut mat_keys: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> = Default::default();
     let mut light_keys: std::collections::BTreeMap<usize, std::collections::BTreeSet<String>> = Default::default();
+    let mut lit_later: std::collections::BTreeSet<usize> = Default::default(); // of the lamps that throw no light on: those that change. They change nothing of the stored light
     for tr in &sc.tracks {
         for (mi, v) in &tr.materials {
             if let Some(o) = v.as_object() {
@@ -397,7 +398,9 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
             }
         }
         for (li, v) in &tr.lights {
-            if let Some(o) = v.as_object() {
+            if j.lights.get(*li).is_some_and(|l| !l.bounces) && Some(*li) != sun_i {
+                lit_later.insert(*li);
+            } else if let Some(o) = v.as_object() {
                 light_keys.entry(*li).or_default().extend(o.keys().cloned());
             }
         }
@@ -437,14 +440,15 @@ pub(super) fn start(o: &Opts) -> Result<Start, String> {
     // the lights that can ever emit (a light at energy 0 that never changes is left out)
     let light_ids: Vec<usize> = (0..j.lights.len())
         .filter(|&i| Some(i) != sun_i && !j.lights[i].kind.eq_ignore_ascii_case("SUN"))
-        .filter(|&i| (j.lights[i].energy > 0.0 && j.lights[i].visible) || light_keys.contains_key(&i))
+        .filter(|&i| (j.lights[i].energy > 0.0 && j.lights[i].visible) || light_keys.contains_key(&i) || lit_later.contains(&i))
         .collect();
     for (i, l) in j.lights.iter().enumerate() {
         if Some(i) != sun_i && l.kind.eq_ignore_ascii_case("SUN") {
             eprintln!("warn: a second sun '{}' is not rendered", l.name);
         }
     }
-    eprintln!("lights: {} rendered ({} with shadows)", light_ids.len(), light_ids.iter().filter(|&&i| j.lights[i].shadow).count());
+    let direct = light_ids.iter().filter(|&&i| !j.lights[i].bounces).count();
+    eprintln!("lights: {} rendered ({} with shadows{})", light_ids.len(), light_ids.iter().filter(|&&i| j.lights[i].shadow).count(), if direct > 0 { format!(", {direct} light directly only") } else { String::new() });
     let mut ambient = [0f32; 4];
     if let Some(a) = j.world.ambient {
         let s = j.world.ambient_strength.unwrap_or(1.0);

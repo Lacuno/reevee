@@ -218,6 +218,19 @@ pub(super) fn plan_shot(o: &Opts, sc: &Scene, gpu: &Gpu, gm: &mut Vec<GMesh>, b_
             }
         }
     }
+    // (a picture that gives an object no place shows it at scene.json's, which may be far from the key stage's. The export leaves out what stands as in its first picture: that picture kept
+    // the light of the key stage, where the thing lay elsewhere. Seen in lists of pictures with jumps)
+    for (k, &oi) in inst_objs.iter().enumerate() {
+        if !rattles[k] || !dynamic[oi] {
+            continue;
+        }
+        let left_out = sc.tracks.iter().any(|t| {
+            let mut mine = t.objects.iter().filter(|ov| ov.object == oi).peekable();
+            let shown = mine.clone().filter_map(|ov| ov.visible).last().unwrap_or(base[oi].visible);
+            shown && (mine.peek().is_none() || mine.all(|ov| ov.mesh.is_none() && ov.matrix.is_none()))
+        });
+        rattles[k] = !left_out || base[oi].mesh.is_none() || move_of(k, &base[oi]).is_some_and(|d| d <= o.cache_attach);
+    }
 
     // Objects that are ever in another place or shape than at the key stage (a change of material or visibility is none)
     let mut moves = vec![false; j.objects.len()];

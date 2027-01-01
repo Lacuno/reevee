@@ -73,6 +73,10 @@ float3 shade_simple(instance_acceleration_structure as, thread const Scn& S, tex
                 e += vw * v; sv += vw; e1 += q.w[c] * v; sw += q.w[c];
             }
             E += sv > 1e-7f ? e / sv : e1 / max(sw, 1e-7f);
+#ifdef ZN_DIRECT_LAMPS
+            // (a lamp that throws no light on is not in the stored light: asked itself, or what a mirror shows would lack it)
+            for (uint li = 0; li < S.F->nlights; ++li) if (S.lights[li].p.x < -1.5f) { float3 Ld; float so; E += light_irr(as, S, S.lights[li], s.P, s.N, s.Ng, eps, lu, Ld, so); }
+#endif
         } else for (uint li = 0; li < S.F->nlights; ++li) if (S.lights[li].p.z < 0.5f) { float3 Ld; float so; E += light_irr(as, S, S.lights[li], s.P, s.N, s.Ng, eps, lu, Ld, so); }
     }
     float3 L = s.emission + diff * E;

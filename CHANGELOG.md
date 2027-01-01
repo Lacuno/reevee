@@ -12,9 +12,20 @@
   These were among the slowest shots of that film. Shots without such movement take as long as before.
 - The price: the pictures differ from the ones without these three switches by 0.13 to 0.21 levels of 255 on average, by about 3 in the worst block of 16x16 pixels.
 
+**Mended**
+- A camera with a lens shift (Shift X or Y): what lay only in the shifted part of the picture got no stored light and came out black or far too dark. Every part of the renderer now takes the
+  camera's window from one place, and the exporter hands over the shift of an orthographic camera too.
+- With only some pictures of a shot rendered, a moving thing could be black in the first of them.
+
+**New**
+- A lamp with Max Bounces 0 in Blender (`"bounces": false` in scene.json) lights what it shines on, but that light is not thrown on. A small lamp that moves then no longer asks for new light in
+  the whole scene. The sun ignores it.
+- The program warns when a part of a picture has no stored light of its own.
+- Tests for all this: `cargo test --release -- --test-threads 1` (needs the graphics chip) and `exporter/tests/lens_shift.py` (in Blender).
+
 **Not tested yet:** the Blender add-on (it does not use these switches), upright pictures, glass with large movement.
 
-Without these switches every picture should stay as in 0.1.3.
+Without these switches, a lens shift or a lamp with Max Bounces 0, every picture should stay as in 0.1.3, apart from the black first picture mended above.
 
 ## 0.1.3
 

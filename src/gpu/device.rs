@@ -22,6 +22,7 @@ pub struct Gpu {
     pub mark: Later<Pso>,
     pub reach: Later<Pso>,
     pub need: Later<Pso>,
+    pub unlit: Later<Pso>,
     /// quick_shade, quick_decide, render_list, quick_lamps, quick_sun, quick_layers, quick_lampbits
     pub quick: [Later<Pso>; 9],
     /// --lean: lean_plan, lean_shade1, lean_look, lean_shade2, lean_join, lean_lamps
@@ -40,7 +41,7 @@ pub struct Gpu {
 
 impl Gpu {
     /// `defs`: #define lines for the pictures' kernels and for the light's (used where the scene has code of its own).
-    pub fn new(shader_src: &str, graphs: Option<String>, defs: [String; 2], bend: bool, soft: usize, lampsee: bool) -> Result<Gpu, String> {
+    pub fn new(shader_src: &str, graphs: Option<String>, defs: [String; 2], bend: bool, soft: usize, lampsee: bool, direct: bool) -> Result<Gpu, String> {
         let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
         if !device.supportsRaytracing() {
             return Err("this GPU has no Metal ray tracing".into());
@@ -58,6 +59,7 @@ impl Gpu {
         let extra = format!("{extra}{test_defs}{}{}", if bend { "#define ZN_BEND 1\n" } else { "" }, if soft > 0 { format!("#define ZN_SOFT {soft}\n") } else { String::new() }); // (the code for solid glass, only where there is some)
         // (the code for lamps that mirrors show, only where there are some: every other scene keeps its shaders to the letter)
         let extra = if lampsee { format!("{extra}#define ZN_LAMPSEE 1\n") } else { extra };
+        let extra = if direct { format!("{extra}#define ZN_DIRECT_LAMPS 1\n") } else { extra };
         let extra = if cold { format!("{extra}#define ZN_COLD {}u\n", std::time::UNIX_EPOCH.elapsed().map_or(1, |t| t.as_millis() as u32 | 1)) } else { extra };
         let counted = format!("{extra}{shader_src}");
         let shader_src: &str = if extra.is_empty() { shader_src } else { &counted };
@@ -162,6 +164,7 @@ impl Gpu {
         let mark = mk("cache_mark");
         let reach = mk("cache_reach");
         let need = mk("cache_need");
+        let unlit = mk("cache_unlit");
         let quick = [mk("quick_shade"), mk("quick_decide"), mk("render_list"), mk("quick_lamps"), mk("quick_sun"), mk("quick_layers"), mk("quick_lampbits"), mk("mirror_more"), mk("mirror_mean")];
         let lean = [mk("lean_plan"), mk("lean_shade1"), mk("lean_look"), mk("lean_shade2"), mk("lean_join"), mk("lean_lamps"), mk("lean_pre")];
         let late = [mk("layers_shade"), mk("late_mirror"), mk("late_ask"), mk("late_trace"), mk("layers_sum"), mk("lean_sum"), mk("lamps_ask"), mk("lamps_trace"), mk("lamps_sum"), mk("mirror_sun")];
@@ -197,7 +200,7 @@ impl Gpu {
             if later { jobs.extend(late.iter().map(slot)) } else { jobs.extend([&quick[5], &lean[5]].map(slot)) }
             jobs.extend([&quick[2], &quick[1], &lean[0], &lean[2], &lean[4]].map(slot)); // (quick[2], render_list: compiled on demand it cost 1.2 s in nearly every shot)
         }
-        jobs.extend([&need, &touch, &copy, &mix, &lamps, &combine, &add, &fill].map(slot));
+        jobs.extend([&need, &unlit, &touch, &copy, &mix, &lamps, &combine, &add, &fill].map(slot));
         jobs.extend(vis_pso.iter().map(|p| p.slot.clone() as Arc<dyn Job>));
         if TWEEN.load(SeqCst) {
             jobs.insert(4, slot(&tween[4])); // (tween_seen: one of the big ones)
@@ -214,7 +217,7 @@ impl Gpu {
                 }
             });
         }
-        Ok(Gpu { device, queue, render, cache, cache_old, cache_own, cache_glow, combine, add, fill, refp, copy, mix, lamps, touch, place, mark, reach, need, quick, lean, late, tween, vis_pso, vis_ds, one_draw: Default::default(), jobs: all })
+        Ok(Gpu { device, queue, render, cache, cache_old, cache_own, cache_glow, combine, add, fill, refp, copy, mix, lamps, touch, place, mark, reach, need, unlit, quick, lean, late, tween, vis_pso, vis_ds, one_draw: Default::default(), jobs: all })
     }
 
     /// Waits for all pipelines of a normal run (--hold).

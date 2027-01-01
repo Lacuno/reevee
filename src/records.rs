@@ -45,6 +45,12 @@ pub(crate) fn subdivide(m: &mut crate::scene::Mesh) {
 /// distance R = sqrt(power x max colour x 0.01 / threshold) m as (1 - (d/R)^4)^2, d the distance to the light's
 /// centre: a law fitted to Blender 5.2.2's EEVEE renders (5 points, two lights,
 /// within 0.2 %). For comparisons with an EEVEE picture only.
+/// What the stored light sees of a lamp that throws no light on (`bounces` false): nothing, and the same nothing in every picture. (No shadow: the store would note it as "blocked"
+/// nearly everywhere, and the picture asks fewer rays of such a lamp. Its place in the list stays taken, for lamps are known by their number.)
+pub(crate) fn no_glight() -> GLight {
+    GLight { c: [0.0, 0.0, -1000.0, 2.0], nl: [0.0, 0.0, -1.0, -2.0], p: [-1.0, 0.0, 0.0, 0.0], ..Default::default() }
+}
+
 pub(crate) fn make_glight(l: &crate::scene::LightDesc, ov: Option<&serde_json::Value>, slot: i32, cutoff: f32) -> GLight {
     let get_f = |k: &str| ov.and_then(|o| o.get(k)).and_then(|x| x.as_f64()).map(|x| x as f32);
     let m: M4 = ov.and_then(|o| o.get("matrix")).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(l.matrix);
@@ -65,6 +71,9 @@ pub(crate) fn make_glight(l: &crate::scene::LightDesc, ov: Option<&serde_json::V
     let power = if vis { en } else { 0.0 };
     let mut g = GLight { c: [m[3], m[7], m[11], 0.0], p: [slot as f32, 0.0, 0.0, 0.0], ..Default::default() };
     g.u[3] = shadow as u32 as f32;
+    if !l.bounces {
+        g.p[0] = -2.0; // (shaders, `shade_simple`: not in the stored light)
+    }
     g.nl = [nl.x, nl.y, nl.z, -2.0];
     let k;
     if kind == "AREA" {

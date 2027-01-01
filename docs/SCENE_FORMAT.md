@@ -44,6 +44,8 @@ fields are ignored. Fields marked * are required. A number in brackets is what R
 - `lights`: `name`, `type`* (`SUN`, `AREA`, `POINT`, `SPOT`), `color` (white), `energy` (0), `matrix`*, `visible` (true), `shadow` (true). SUN: `angle` in
   radians. AREA: `shape` (`SQUARE`, `RECTANGLE`, `DISK`, `ELLIPSE`) and `size` in metres. `glossy` (true or false): whether mirrors and shiny
   surfaces show the lamp; without the key they do not. POINT, SPOT: `size` is the radius.
+  `bounces` (true): false = the lamp lights what it shines on, but that light is not thrown on (Blender: the light's Max Bounces 0; not for a SUN).
+  A small lamp that moves then costs no new light store for each picture.
   SPOT: `spot` = [full cone angle in radians, blend]; a `matrix` scaled unevenly stretches the cone to an ellipse. Energy is in Blender's units: watts, for the sun W/m².
 - `world`: `sky` (the EXR), `sky_strength` (1), `sun` (the sun's number in `lights`; without it the first `SUN`. One sun shines), `ambient`
   (linear RGB for all light but what the camera sees; without it the sky lights the scene), `ambient_strength` (1), `sky_rays` (with

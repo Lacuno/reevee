@@ -70,18 +70,9 @@ pub(crate) fn layout_pre(sc: &Scene, nrm: &[[f32; 3]], state: &[ObjState], inst_
     }
     let n = gm.len();
     let mut pre = LayoutPre { tri_edge: vec![vec![]; n], tri_near: vec![vec![]; n], tri_strip: vec![vec![]; n], tri_pair: vec![vec![]; n], tri_area: vec![vec![]; n], tri_dist: vec![vec![]; n], open: vec![false; n], used: vec![false; n], hidden: vec![false; n], tri_flip: vec![vec![]; n], solid: vec![vec![]; n], vtx_tri: vec![vec![]; n], vtx_flip: vec![vec![]; n], vtx_disagree: vec![vec![]; n], flipped_shells: 0, lo, hi };
-    // Up to 16 cameras of all of tracks.json: position, axes, half widths at 1 m
-    let cams: Vec<(Vec3, Vec3, Vec3, Vec3, f32, f32)> = {
-        let (n, m) = (sc.tracks.len(), sc.tracks.len().min(16));
-        let (w, h) = res;
-        let hw = h as f32 / w as f32;
-        (0..m).map(|i| {
-            let c = &sc.tracks[if m > 1 { i * (n - 1) / (m - 1) } else { 0 }].camera;
-            let (p, q) = cam_basis(c);
-            let tx = 0.5 * extents(c, w as u32, h as u32).0;
-            (p, q * Vec3::X, q * Vec3::Y, q * -Vec3::Z, tx, tx * hw)
-        }).collect()
-    };
+    // up to 16 cameras of all of tracks.json
+    let cams = crate::geometry::shot_windows(&sc.tracks, 16, res.0 as u32, res.1 as u32);
+    if let Some(e) = crate::geometry::store_misses("the grid's fineness", &cams.iter().map(|k| k.place_cam(false)).collect::<Vec<_>>(), &sc.tracks, 16, res.0 as u32, res.1 as u32) { crate::geometry::store_warns(&e); }
     let cams = &cams;
     type Res = (usize, Vec<f32>, Vec<f32>, Vec<bool>, Vec<f32>, Vec<f32>, bool, bool, Vec<bool>, Vec<bool>, Vec<bool>, usize, Vec<u32>, Vec<u32>, Vec<[u32; 2]>);
     let res: Vec<Res> = std::thread::scope(|scope| {
@@ -117,12 +108,7 @@ pub(crate) fn layout_pre(sc: &Scene, nrm: &[[f32; 3]], state: &[ObjState], inst_
                             let rad = (a - cc).length().max((b - cc).length()).max((c - cc).length()) * scale;
                             mats.iter().flat_map(|m| {
                                 let w = xf_point(m, cc);
-                                cams.iter().map(move |&(p, x, y, z, tx, ty)| {
-                                    let v = w - p;
-                                    let d = v.dot(z);
-                                    let seen = d > -rad && v.dot(x).abs() < tx * d.max(0.0) + rad * (1.0 + tx) && v.dot(y).abs() < ty * d.max(0.0) + rad * (1.0 + ty);
-                                    if seen { 2.0 * tx * v.length() } else { f32::MAX }
-                                })
+                                cams.iter().map(move |k| if k.sees(w, rad) { k.ext().0 * (w - k.eye()).length() } else { f32::MAX })
                             }).fold(f32::MAX, f32::min)
                         });
                         ts.push(emax > 2.5 * size && tn[t] < f32::MAX);

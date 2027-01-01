@@ -23,6 +23,20 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
+/// from this share of a picture's places without light points of their own on, the run says so (`cache_unlit`). and from so many on: where nearly all lies behind glass or leaves some 85
+/// places of a picture are asked, and one of them is no fault (good runs have single ones: 3 of 263,133).
+const UNLIT_WARN: (f32, usize) = (0.005, 20);
+fn too_dark(bad: usize, asked: usize) -> bool {
+    bad >= UNLIT_WARN.1 && bad as f32 > UNLIT_WARN.0 * asked as f32
+}
+#[test]
+fn a_few_places_are_no_alarm() {
+    // (a picture full of hedge: 85 asked; a picture in the open: 4,128. 5 % of it dark; single ones)
+    for (bad, asked, told) in [(0, 0, false), (1, 85, false), (4, 85, false), (40, 85, true), (85, 85, true), (1, 4128, false), (19, 4128, false), (25, 4128, true), (206, 4128, true), (0, 4128, false)] {
+        assert_eq!(too_dark(bad, asked), told, "{bad} of {asked}");
+    }
+}
+
 pub fn run(o: &Opts) -> Result<Stats, String> {
     let Start { t0, sc, w, h, ns, graphs, acols, fixed, bend, gpu, nv, ni, mut tmat, mut gm, ntris, default_mat, base_mats, mats, texs, dummy: _dummy, tex_ids, sky_hash, sky_tex, skyl_tex, lut_tex, lut_n, shaper, b_pos, b_nrm, b_uv, b_idx, b_mat, b_tex, b_dfg, n_attr, attr_tab, attr_span, b_adat, b_atab, base_params, b_par, b_par_cache, load_ms, upload_ms, blas_plan, sun_i, sun_irr, sun_dir, sun_tan, mut flags, mat_keys, dims, shines, own_light, nslots, group, light_ids, ambient, haze, haze_dist } = start(o)?;
     let j = &sc.json;
@@ -234,10 +248,14 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 g.rad[c] *= light_scale;
             }
             // a static unshadowed area light is smooth: its direct light goes into the cache (exact per point)
-            if own.is_none() && g.u[3] < 0.5 && g.c[3] < 1.5 {
+            if own.is_none() && g.u[3] < 0.5 && g.c[3] < 1.5 && j.lights[li].bounces {
                 g.p[2] = 1.0;
             }
             gl_render.push(g);
+            if !j.lights[li].bounces {
+                gl_cache.push(no_glight());
+                continue;
+            }
             if let (Some(_), Some(top)) = (own, group) {
                 let mut r = make_glight(&j.lights[li], sc.tracks[top].lights.iter().find(|x| x.0 == li).map(|x| &x.1), 0, light_cutoff);
                 (0..3).for_each(|c| r.rad[c] *= light_scale);
@@ -380,18 +398,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
 
     // ---- the cache buffers: one per pass (a local update reads every pass's key values), the points' direct
     // sun and lights (esun), the linear slots and their per-frame combination
-    // Up to 16 of the shot's cameras (of all of tracks.json, so a frame renders the same in any run), for the cells that get more rays
-    let cams: Vec<[[f32; 4]; 4]> = {
-        let n = sc.tracks.len();
-        let m = n.min(16);
-        (0..m).map(|i| {
-            let c = &sc.tracks[if m > 1 { i * (n - 1) / (m - 1) } else { 0 }].camera;
-            let (p, q) = cam_basis(c);
-            let tx = 0.5 * extents(c, w as u32, h as u32).0;
-            let (x, y, z) = (q * Vec3::X, q * Vec3::Y, q * -Vec3::Z);
-            [p.extend(w as f32 / (2.0 * tx)).into(), x.extend(tx).into(), y.extend(tx * (h as f32 / w as f32).max(1.0)).into(), z.extend(0.0).into()]
-        }).collect()
-    };
+    // up to 16 of the shot's cameras (of all of tracks.json, so a frame renders the same in any run), for the cells that get more rays
+    let cams: Vec<[[f32; 4]; 5]> = shot_windows(&sc.tracks, 16, w, h).iter().map(|k| k.place_cam(true)).collect();
+    if let (false, Some(e)) = (o.no_cache, crate::geometry::store_misses("the cells close to a camera", &cams, &sc.tracks, 16, w, h)) { crate::geometry::store_warns(&e); }
     let ncams = cams.len() as u32;
     let close = !debug("no-close") && !cams.is_empty();
     // Moves the points a..b of the grid out of the solids that stand on their faces (cache_place); returns the GPU ms.
@@ -456,17 +465,8 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     }
     let mflags = flags & !(F_SH_ONEWALK | F_LAMPS_ALL | F_ONCE);
     let mcams = sc.tracks.len().min(48);
-    let b_mc = {
-        let (n, m) = (sc.tracks.len(), mcams);
-        let mc: Vec<[[f32; 4]; 4]> = (0..m).map(|i| {
-            let c = &sc.tracks[if m > 1 { i * (n - 1) / (m - 1) } else { 0 }].camera;
-            let (p, q) = cam_basis(c);
-            let tx = 0.5 * extents(c, w as u32, h as u32).0;
-            let (x, y, z) = (q * Vec3::X, q * Vec3::Y, q * -Vec3::Z);
-            [p.extend(0.0).into(), x.extend(tx).into(), y.extend(tx * h as f32 / w as f32).into(), z.extend(0.0).into()]
-        }).collect();
-        gpu.buffer_from(&mc)
-    };
+    let b_mc = gpu.buffer_from(&shot_windows(&sc.tracks, mcams, w, h).iter().map(|k| k.place_cam(false)).collect::<Vec<_>>());
+    if let (false, Some(e)) = (o.no_cache, crate::geometry::store_misses("what the shot's cameras see", Gpu::read(&b_mc, mcams), &sc.tracks, mcams, w, h)) { crate::geometry::store_warns(&e); }
     let b_seen = gpu.buffer(if o.no_cache || coarse == 0 { 16 } else { total * 3 }); // (three planes: seen; in cells over SMALL_PX wide; looked at in any way)
     // a stage to look at, and its cameras (first, end, step)
     struct Stage { tl: Accel, tb: Buf, go: Buf, bi: Buf, bim: Buf, mats: Buf, par: Buf, cams: (usize, usize, usize), near: bool }
@@ -478,7 +478,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         }
         let mw = env_f("REEVEE_MARK_W", 960.0) as u32;
         let mh = (mw * h as u32 / w as u32).max(1);
-        let mp = [mw, mh, mcams as u32, w as u32];
+        let mp = [mw, mh, mcams as u32, 0];
         let px = mw as usize * mh as usize;
         let fr = Frame { split: faint as u32, flags: mflags, pixel_angle: 1e-3, clip_start: sc.tracks[0].camera.clip_start, spec_rough_trace: o.spec_trace, npoints: total as u32, acols: acols.len() as u32, tie_cells, tie_bits, ..Default::default() };
         let mut ms = 0.0;
@@ -817,6 +817,12 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             }
         }
         let found: &[u8] = Gpu::read(&bo, total);
+        if let Ok(dir) = std::env::var("REEVEE_DUMP_CACHE") {
+            // (test: 0 = not asked whether it stands in the open, 1 = it does not, 2 = it does)
+            let mut a = vec![0u8; total];
+            open.iter().for_each(|&i| a[i as usize] = 1 + (found[i as usize] != 0) as u8);
+            let _ = std::fs::write(format!("{dir}/open.bin"), a);
+        }
         let mut nopen = 0;
         for i in open.iter().copied().filter(|&i| found[i as usize] != 0) {
             block_of(i, pts, |q| { v[q] = top; nopen += 1 });
@@ -1513,6 +1519,9 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         }
         let n = order.len();
         let every = if o.cache_full { 1 } else { o.cache_every.max(1) };
+        if o.cache_full {
+            eprintln!("note: --cache-full computes all light anew in every picture whose light changes: --cache-every, --local-mix, --grow-max and --lamp-mix save nothing beside it");
+        }
         // An object that comes or goes is a step, and so is one that shows another mesh once. one that shows another in frame after frame grows (plaster,
         // foam, tape): the light around it is mixed, and all its own points are computed in every frame (GROWN_MAX of them at most). Before, each
         // such frame was an anchor: mixing its own points, which are others in every frame, had put X01's tape off by up to 28 levels
@@ -1778,6 +1787,10 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     mem("visibility targets");
     let mut vis_ms: Vec<f64> = Vec::new();
     let mut cache_note = String::new();
+    // places of the pictures looked at by `cache_unlit`, how many of them had no light point of their own, the worst picture and its share
+    let (mut lit_asked, mut unlit, mut unlit_worst) = (0usize, 0usize, (0f32, 0i32));
+    let check = env_f("REEVEE_CHECK", 1.0) > 0.0;
+    let mut own_slots: Vec<std::ops::Range<usize>> = vec![]; // (the points of things that grow, computed for one picture alone and given back since)
     let mut mats_last: Vec<String> = Vec::new();
     let mut region_points: Vec<usize> = Vec::new();
 
@@ -1881,6 +1894,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     let last_use: std::collections::HashMap<usize, usize> = frames.iter().enumerate().flat_map(|(k, f)| plan.get(f).filter(|p| p.0 != p.1).into_iter().flat_map(move |p| [(p.0, k), (p.1, k)])).collect();
     let mut drawn = 0; // (a frame that tracks.json does not have is no picture that anybody fetches)
     for (nth, &f) in frames.iter().enumerate() {
+        own_slots.clear();
         let mut own_light = false; // (--move-mix computed what is seen for this very picture)
         let Some(tr) = sc.tracks.iter().find(|t| t.frame == f) else {
             eprintln!("frame {f}: not in tracks.json, skipped");
@@ -2764,6 +2778,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                         let nd = need.borrow();
                         list.retain(|&i| if all_seen && !o.local_mix { nd[i as usize] as usize >= npass } else { pts[i as usize][0] & (PT_SEEN | PT_NEAR) != 0 && nd[i as usize] != 0 });
                     }
+                    own_slots = grown.iter().map(|&k| slot_of(k)).collect();
                     let mut nf = list.len();
                     if nf > 0 || !grown.is_empty() {
                         let CacheStage { cgi, cdescs, .. } = cache_stage(&state, &fs, &gi, &descs, &imats);
@@ -2926,18 +2941,12 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         crate::prof::phase("camera and commands");
         // ---- per-sample camera, jitter, shutter time, sun point
         let cam = &tr.camera;
-        let (p0, q0) = cam_basis(cam);
+        let win = Window::of(cam, w, h);
+        let (p0, q0) = (win.eye(), win.turn());
         let mirror = crate::geometry::mirrored(cam);
-        let shift_x = if mirror { -cam.shift_x } else { cam.shift_x };
         let prev = tr.cam_prev.as_ref().map(cam_basis);
         let next = tr.cam_next.as_ref().map(cam_basis);
-        let fit_h = match cam.sensor_fit.to_ascii_uppercase().as_str() {
-            "VERTICAL" => false,
-            "HORIZONTAL" => true,
-            _ => w >= h,
-        };
-        let (ext_w, ext_h) = extents(cam, w, h);
-        let ext_max = if fit_h { ext_w } else { ext_h };       // (Blender's shift counts in the side the lens is fitted to)
+        let (ext_w, ext_h) = win.ext();
         // depth of field (Blender's names): aperture radius = focal length / f-number / 2
         let dof = cam.dof.as_ref().filter(|d| d.get("use_dof").or(d.get("use")).and_then(|x| x.as_bool()).unwrap_or(true));
         let (ap_r, focus) = match dof {
@@ -2965,7 +2974,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
                 _ => (p0, q0),
             };
             let (cx, cy, cz) = (cq * Vec3::X, cq * Vec3::Y, cq * Vec3::Z);
-            let fwd = -cz + cx * (shift_x * ext_max) + cy * (cam.shift_y * ext_max);
+            let fwd = -cz + cx * win.shift().0 + cy * win.shift().1;
             let (du, dv) = concentric((p2[s] as f32 + 0.5) / ns as f32, (radical_inverse(p2[s] as u32) + 0.5 / ns as f32 + 0.37) % 1.0);
             let sdir = (sd + (st * du + sb * dv) * sun_tan).normalize();
             // the penumbra test: 16 points round the sun's rim (measured against all 64 directions everywhere: 0.03 %
@@ -3071,6 +3080,38 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         }
         fixed[0].check(fr.flags)?;
         let mut gms = 0.0;
+        // every place the picture shows must have been given light points of its own. Asked with the picture's own camera, some 4,000 places a picture
+        if use_cache && coarse != 0 && !debug("no-need") && check {
+            let step = ((w as f32 * h as f32 / 4096.0).sqrt() as u32).max(1);
+            let (nx, ny) = (w.div_ceil(step), h.div_ceil(step));
+            let grid = [nx, step];
+            let out = gpu.buffer((nx * ny) as usize * 16);
+            let cmd = gpu.queue.commandBuffer().unwrap();
+            let bound = gpu::Bound {
+                tlas: tlas.as_ref().unwrap(),
+                blas: &all_blas,
+                textures: &[],
+                buffers: vec![(1, &b_pos), (2, &b_nrm), (4, &b_idx), (5, &b_tmat), (6, &b_gm), (7, b_inst.as_ref().unwrap()), (11, &b_ctri), (12, &b_sps), (18, &out), (20, b_tbase.as_ref().unwrap()), (21, b_gobj.as_ref().unwrap())],
+                bytes: vec![(13, bytemuck::bytes_of(&fr)), (14, bytemuck::bytes_of(&grid))],
+                tex_slots: vec![],
+            };
+            gpu::encode(&cmd, &gpu.unlit, &bound, MTLSize { width: nx as usize, height: ny as usize, depth: 1 }, MTLSize { width: 8, height: 8, depth: 1 });
+            crate::prof::run(&cmd, "compute");
+            let nd = need.borrow();
+            let (mut asked, mut bad) = (0usize, 0usize);
+            for q in Gpu::read::<[u32; 4]>(&out, (nx * ny) as usize).iter().filter(|q| q[0] != u32::MAX && !own_slots.iter().any(|r| r.contains(&(q[0] as usize)))) {
+                asked += 1;
+                bad += ((0..3).map(|c| if nd.get(q[c] as usize).is_some_and(|&n| (n as usize) < npass) { q[3] >> (10 * c) & 1023 } else { 0 }).sum::<u32>() > 500) as usize;
+            }
+            lit_asked += asked;
+            unlit += bad;
+            let share = bad as f32 / asked.max(1) as f32;
+            if too_dark(bad, asked) {
+                // (at once, at the first such picture: a wrong window is not to be found out after the whole shot)
+                if unlit_worst.0 == 0.0 { eprintln!("WARNING: frame {f}: {bad} of the {asked} places looked at have no light points of their own and are too dark or wrong. The light store does not know what the camera sees there (src/geometry.rs, `Window`). --cache-full computes it all, slowly."); }
+                if share > unlit_worst.0 { unlit_worst = (share, f); }
+            }
+        }
         let b_out8 = out_pool.take(&gpu);
         let cmd = gpu.queue.commandBuffer().unwrap();
         if use_vis {
@@ -3190,12 +3231,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
             let (ab, mk) = b_tween.get_or_insert_with(|| (gpu.private_buffer(n * 48), gpu.private_buffer(n * 4)));
             let (qs, _) = (&b_quick.get_or_insert_with(|| (gpu.private_buffer(n * 96), gpu.private_buffer(n * 16), gpu.private_buffer(n * 4), gpu.private_buffer(n * 32), gpu.buffer(64), gpu.private_buffer(n * 16))).1, ());
             let track = |f: i32| sc.tracks.iter().find(|t| t.frame == f).unwrap();
-            let camera = |c: &crate::scene::CameraDesc| -> [[f32; 4]; 4] {
-                let (p, q) = cam_basis(c);
-                let ((ew, eh), (x, y, z)) = (extents(c, w, h), (q * Vec3::X, q * Vec3::Y, q * -Vec3::Z));
-                let m = if fit_h { ew } else { eh };
-                [p.extend(if crate::geometry::mirrored(c) { -c.shift_x } else { c.shift_x } * m).into(), x.extend(ew).into(), y.extend(eh).into(), z.extend(c.shift_y * m).into()]
-            };
+            let camera = |c: &crate::scene::CameraDesc| Window::of(c, w, h).tween_cam();
             let (ea, eb) = ends[&f];
             let own = (ea, eb) != (fa, fb);
             let cams = [camera(cam), camera(&track(fa).camera), camera(&track(fb).camera), camera(&track(ea).camera), camera(&track(eb).camera)];
@@ -3615,7 +3651,7 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
     }
     let drain = tw.elapsed().as_secs_f64() * 1e3;
     println!(
-        "summary: {} frames {}x{} x{} samples | load {:.0} ms, upload {:.0} ms, waited for shaders {:.0} ms, BLAS {:.1} ms GPU ({} meshes, {} tris), cache {:.0} ms GPU ({} points) | render GPU mean {:.1} ms/frame ({:.2} ms/sample), wall mean {:.1} ms/frame, writer drain {:.0} ms | key cache hash {:016x}",
+        "summary: {} frames {}x{} x{} samples | load {:.0} ms, upload {:.0} ms, waited for shaders {:.0} ms, BLAS {:.1} ms GPU ({} meshes, {} tris), cache {:.0} ms GPU ({} points) | render GPU mean {:.1} ms/frame ({:.2} ms/sample), wall mean {:.1} ms/frame, writer drain {:.0} ms | key cache hash {:016x}{}",
         stats.frame_gpu_ms.len(),
         w,
         h,
@@ -3632,8 +3668,12 @@ pub fn run(o: &Opts) -> Result<Stats, String> {
         mean(&stats.frame_gpu_ms) / ns as f64,
         mean(&stats.frame_wall_ms),
         drain,
-        stats.cache_hash
+        stats.cache_hash,
+        if lit_asked == 0 { if crate::geometry::STORE_WRONG.load(std::sync::atomic::Ordering::SeqCst) { " | WARNING: without light points, perhaps: see above".into() } else { String::new() } } else { format!(" | {}without light points: {unlit} of {lit_asked} places looked at", if unlit_worst.0 > 0.0 || crate::geometry::STORE_WRONG.load(std::sync::atomic::Ordering::SeqCst) { "WARNING: " } else { "" }) }
     );
+    if unlit_worst.0 > 0.0 {
+        eprintln!("WARNING: parts of the pictures have no light points of their own, most in frame {}: {:.1} % of what it shows", unlit_worst.1, unlit_worst.0 * 100.0);
+    }
     if !whole.is_empty() {
         let n: usize = whole.values().sum();
         let why: Vec<String> = whole.iter().map(|(w, k)| if whole.len() > 1 { format!("{w} ({k})") } else { w.to_string() }).collect();

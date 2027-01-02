@@ -1,59 +1,67 @@
-//! The words of scene.json: what a mesh, a material, a picture, an object, a lamp, the world and the camera may say, with the value that stands for what is missing.
-//! serde fills these records; nothing is computed here.
+//! The words of scene.json (format v0, docs/SCENE_FORMAT.md): what a mesh, a material, a texture, an object, a lamp, the
+//! world and the camera may say, and the value that stands for what is missing. serde fills these records; nothing is
+//! computed here. The fields have the names that the files use.
 use super::*;
 
+/// A mesh, material or texture: by its number, its name, or in a slot with more settings, of which only `tex` is read.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(untagged)]
-pub enum IdRef {
-    Idx(usize),
+pub enum Reference {
+    Number(usize),
     Name(String),
-    /// A texture slot {tex, uv, scale, offset, channel, invert, flip_green}: v1 reads `tex` only
     Slot { tex: usize },
 }
 
-/// An array in geom.bin: [offset_bytes, count] or {"offset": .., "count": ..}.
+/// Where an array lies in geom.bin: [offset in bytes, count] or {"offset": .., "count": ..}.
 #[derive(Deserialize, Clone, Copy, Debug, Default)]
 #[serde(from = "Value")]
-pub struct ArrRef {
+pub struct ArrayPlace {
     pub offset: usize,
     pub count: usize,
 }
 
-impl From<Value> for ArrRef {
-    fn from(v: Value) -> Self {
-        let g = |v: &Value| v.as_u64().unwrap_or(0) as usize;
-        match &v {
-            Value::Array(a) if a.len() >= 2 => ArrRef { offset: g(&a[0]), count: g(&a[1]) },
-            Value::Object(o) => ArrRef {
-                offset: o.get("offset").or(o.get("byte_offset")).map(g).unwrap_or(0),
-                count: o.get("count").or(o.get("len")).map(g).unwrap_or(0),
+impl From<Value> for ArrayPlace {
+    fn from(json: Value) -> Self {
+        let whole_number = |json: &Value| json.as_u64().unwrap_or(0) as usize;
+        match &json {
+            Value::Array(fields) if fields.len() >= 2 => ArrayPlace {
+                offset: whole_number(&fields[0]),
+                count: whole_number(&fields[1]),
             },
-            _ => ArrRef::default(),
+            Value::Object(fields) => {
+                let number_named =
+                    |name: &str, other_name: &str| fields.get(name).or(fields.get(other_name)).map_or(0, whole_number);
+                ArrayPlace {
+                    offset: number_named("offset", "byte_offset"),
+                    count: number_named("count", "len"),
+                }
+            }
+            _ => ArrayPlace::default(),
         }
     }
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct MeshDesc {
+pub struct MeshDescription {
     #[serde(default)]
     pub name: String,
-    pub positions: ArrRef,
+    pub positions: ArrayPlace,
     #[serde(default)]
-    pub normals: ArrRef,
+    pub normals: ArrayPlace,
     #[serde(default, alias = "uv", alias = "uvs")]
-    pub uv0: ArrRef,
-    pub indices: ArrRef,
+    pub uv0: ArrayPlace,
+    pub indices: ArrayPlace,
     #[serde(default, alias = "material_index", alias = "tri_materials")]
-    pub tri_material: ArrRef,
-    /// The vertex attributes the object's materials read
+    pub tri_material: ArrayPlace,
+    /// those that the materials read
     #[serde(default)]
-    pub attributes: std::collections::BTreeMap<String, AttrDesc>,
+    pub attributes: std::collections::BTreeMap<String, AttributeDescription>,
     #[serde(default)]
     pub uv0_name: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
-pub struct AttrDesc {
+pub struct AttributeDescription {
     pub offset: usize,
     pub count: usize,
     pub components: usize,
@@ -67,48 +75,48 @@ fn yes() -> bool {
     true
 }
 
-fn white() -> Vec<f32> {
+fn light_grey() -> Vec<f32> {
     vec![0.8, 0.8, 0.8, 1.0]
 }
 
-fn ior_default() -> f32 {
+fn ior_of_glass() -> f32 {
     1.5
 }
 
-fn half_() -> f32 {
+fn one_half() -> f32 {
     0.5
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct MaterialDesc {
+pub struct MaterialDescription {
     #[serde(default)]
     pub graph: Option<Value>,
     #[serde(default)]
     pub name: String,
-    #[serde(default = "white")]
+    #[serde(default = "light_grey")]
     pub base_color: Vec<f32>,
     #[serde(default)]
-    pub base_color_tex: Option<IdRef>,
+    pub base_color_tex: Option<Reference>,
     #[serde(default)]
     pub metallic: f32,
     #[serde(default)]
-    pub metallic_tex: Option<IdRef>,
-    #[serde(default = "half_")]
+    pub metallic_tex: Option<Reference>,
+    #[serde(default = "one_half")]
     pub roughness: f32,
     #[serde(default)]
-    pub roughness_tex: Option<IdRef>,
-    #[serde(default = "ior_default")]
+    pub roughness_tex: Option<Reference>,
+    #[serde(default = "ior_of_glass")]
     pub ior: f32,
     #[serde(default)]
     pub transmission: f32,
     #[serde(default = "one")]
     pub alpha: f32,
     #[serde(default)]
-    pub alpha_tex: Option<IdRef>,
+    pub alpha_tex: Option<Reference>,
     #[serde(default)]
     pub alpha_mode: Option<String>,
     #[serde(default)]
-    pub normal_tex: Option<IdRef>,
+    pub normal_tex: Option<Reference>,
     #[serde(default = "one")]
     pub normal_strength: f32,
     #[serde(default)]
@@ -116,12 +124,12 @@ pub struct MaterialDesc {
     #[serde(default)]
     pub emission_strength: f32,
     #[serde(default)]
-    pub emission_tex: Option<IdRef>,
+    pub emission_tex: Option<Reference>,
     #[serde(default)]
     pub backface_cull: bool,
-    #[serde(default = "half_")]
+    #[serde(default = "one_half")]
     pub specular: f32,
-    #[serde(default = "onef_opt")]
+    #[serde(default = "whole_weight")]
     pub bsdf_weight: Option<f32>,
     #[serde(default)]
     pub shadow_alpha: Option<f32>,
@@ -133,25 +141,25 @@ pub struct MaterialDesc {
     pub haze: bool,
 }
 
-fn onef_opt() -> Option<f32> {
+fn whole_weight() -> Option<f32> {
     Some(1.0)
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct TextureDesc {
+pub struct TextureDescription {
     pub file: String,
     #[serde(default)]
     pub colorspace: String,
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct ObjectDesc {
+pub struct ObjectDescription {
     #[serde(default)]
     pub name: String,
-    pub mesh: Option<IdRef>,
+    pub mesh: Option<Reference>,
     #[serde(default)]
-    pub materials: Vec<Option<IdRef>>,
-    pub matrix: M4,
+    pub materials: Vec<Option<Reference>>,
+    pub matrix: Matrix,
     #[serde(default = "yes")]
     pub visible: bool,
     #[serde(default = "yes")]
@@ -163,74 +171,79 @@ pub struct ObjectDesc {
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct LightDesc {
+pub struct LampDescription {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default = "white3")]
+    #[serde(default = "white")]
     pub color: [f32; 3],
     #[serde(default)]
     pub energy: f32,
-    pub matrix: M4,
+    pub matrix: Matrix,
     #[serde(default)]
     pub angle: f32,
     #[serde(default = "yes")]
     pub shadow: bool,
-    #[serde(default, deserialize_with = "size_list")]
+    #[serde(default, deserialize_with = "one_or_more_numbers")]
     pub size: Vec<f32>,
     #[serde(default)]
     pub shape: Option<String>,
-    /// hide_render inverted; a hidden light emits nothing.
+    /// a hidden lamp gives no light
     #[serde(default = "yes")]
     pub visible: bool,
-    /// AREA: mirrors and shiny surfaces show the lamp itself (Blender: Ray Visibility > Glossy). Without the key: not shown.
+    /// an area: mirrors and shiny surfaces show the lamp itself (Blender: Ray Visibility > Glossy). Scenes written
+    /// before 25.12.2026 do not say it; there they do not.
     #[serde(default)]
     pub glossy: bool,
-    /// false: the lamp lights what it shines on, and that is all: its light is not thrown on by what it meets (Blender: a light's Max Bounces 0). For a small lamp that travels
-    /// with a thing: the stored light, which would have to be worked out anew for every place it comes to, then takes no notice of it.
+    /// false: the lamp lights what it shines on, and that is all (Blender: a light's Max Bounces 0). For a small lamp
+    /// that travels with a thing: the stored light, which would have to be worked out anew for every place it comes to,
+    /// then takes no notice of it.
     #[serde(default = "yes")]
     pub bounces: bool,
-    /// SPOT: [spot_size (full cone angle, rad), spot_blend].
+    /// a spot: the whole angle of its cone in radians, and how soft its edge is (0 to 1)
     #[serde(default)]
     pub spot: Option<Vec<f32>>,
 }
 
-fn size_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<f32>, D::Error> {
-    let v = Value::deserialize(d)?;
-    Ok(match v {
-        Value::Number(n) => vec![n.as_f64().unwrap_or(0.0) as f32],
-        Value::Array(a) => a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect(),
+fn one_or_more_numbers<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<f32>, D::Error> {
+    Ok(match Value::deserialize(reader)? {
+        Value::Number(number) => vec![number.as_f64().unwrap_or(0.0) as f32],
+        Value::Array(numbers) => numbers
+            .iter()
+            .filter_map(Value::as_f64)
+            .map(|number| number as f32)
+            .collect(),
         _ => vec![],
     })
 }
 
-fn white3() -> [f32; 3] {
+fn white() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
-pub struct WorldDesc {
+pub struct WorldDescription {
     #[serde(default)]
     pub sky: Option<String>,
     #[serde(default = "one")]
     pub sky_strength: f32,
     #[serde(default)]
     pub sun: Option<usize>,
-    /// Optional: constant radiance seen by non-camera rays when the world splits by light path.
+    /// one radiance from all sides for every ray but the camera's, where the world differs by the kind of ray
     #[serde(default)]
     pub ambient: Option<[f32; 3]>,
     #[serde(default)]
     pub ambient_strength: Option<f32>,
-    /// Optional: aerial haze on camera-ray surface hits: {color, strength, dist, max}.
+    /// what lies between the camera and a surface
     #[serde(default)]
-    pub haze: Option<HazeDesc>,
+    pub haze: Option<HazeDescription>,
     #[serde(default)]
     pub sky_rays: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct HazeDesc {
+pub struct HazeDescription {
     pub color: [f32; 3],
     #[serde(default = "one")]
     pub strength: f32,
@@ -240,7 +253,7 @@ pub struct HazeDesc {
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
-pub struct ColorDesc {
+pub struct ColorDescription {
     #[serde(default)]
     pub lut: Option<String>,
     #[serde(default)]
@@ -248,41 +261,41 @@ pub struct ColorDesc {
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct SceneJson {
+pub struct SceneDescription {
     #[serde(default)]
     pub version: u32,
     #[serde(default)]
     pub res: [u32; 2],
     #[serde(default)]
     pub samples: u32,
-    pub meshes: Vec<MeshDesc>,
-    pub materials: Vec<MaterialDesc>,
+    pub meshes: Vec<MeshDescription>,
+    pub materials: Vec<MaterialDescription>,
     #[serde(default)]
-    pub textures: Vec<TextureDesc>,
-    pub objects: Vec<ObjectDesc>,
+    pub textures: Vec<TextureDescription>,
+    pub objects: Vec<ObjectDescription>,
     #[serde(default)]
-    pub lights: Vec<LightDesc>,
+    pub lights: Vec<LampDescription>,
     #[serde(default)]
-    pub world: WorldDesc,
+    pub world: WorldDescription,
     #[serde(default)]
-    pub color: ColorDesc,
-    /// Optional: Blender's pixel filter, {type: "BLACKMAN_HARRIS", width: px} (or `filter_size`
-    /// accepted too). Absent: Blackman-Harris 1.5 px.
+    pub color: ColorDescription,
+    /// Blender's pixel filter, {type: "BLACKMAN_HARRIS", width: pixels}, or `filter_size`; 1.5 pixels where nothing is
+    /// said
     #[serde(default)]
     pub pixel_filter: Option<Value>,
     #[serde(default)]
     pub filter_size: Option<f32>,
-    /// EEVEE's settings of the film (`light_threshold` is read for the --light-threshold option).
+    /// EEVEE's settings of the film; `light_threshold` is read, for the option --light-threshold
     #[serde(default)]
     pub eevee: Option<Value>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
-pub struct CameraDesc {
-    pub matrix: M4,
-    #[serde(default = "lens_default")]
+pub struct CameraDescription {
+    pub matrix: Matrix,
+    #[serde(default = "normal_lens_mm")]
     pub lens_mm: f32,
-    #[serde(default = "sensor_default")]
+    #[serde(default = "full_frame_mm")]
     pub sensor_width_mm: f32,
     #[serde(default)]
     pub sensor_height_mm: Option<f32>,
@@ -292,22 +305,22 @@ pub struct CameraDesc {
     pub shift_x: f32,
     #[serde(default)]
     pub shift_y: f32,
-    #[serde(default = "clip_default")]
+    #[serde(default = "ten_centimetres")]
     pub clip_start: f32,
-    /// Optional: depth of field in Blender's own names, {use_dof, focus_distance (m), aperture_fstop,
-    /// aperture_blades, aperture_rotation, aperture_ratio}; absent or use_dof false = pinhole.
+    /// depth of field in Blender's own words: {use_dof, focus_distance (m), aperture_fstop, aperture_blades,
+    /// aperture_rotation, aperture_ratio}; without it, or with use_dof false: a pinhole
     #[serde(default)]
     pub dof: Option<Value>,
 }
 
-fn lens_default() -> f32 {
+fn normal_lens_mm() -> f32 {
     50.0
 }
 
-fn sensor_default() -> f32 {
+fn full_frame_mm() -> f32 {
     36.0
 }
 
-fn clip_default() -> f32 {
+fn ten_centimetres() -> f32 {
     0.1
 }

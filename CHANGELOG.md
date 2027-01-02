@@ -23,6 +23,18 @@
 - The program warns when a part of a picture has no stored light of its own.
 - Tests for all this: `cargo test --release -- --test-threads 1` (needs the graphics chip) and `exporter/tests/lens_shift.py` (in Blender).
 
+**Easier to read, same pictures**
+- The source is tidied from end to end. The main function went from about 3,700 lines to just over 100 and now reads like a table of contents; names say what they hold; comments say why.
+  Start with `src/README.md` and `shaders/README.md`, which follow one picture through the program.
+- 25 pictures of real films are the same as before, byte for byte (EXR: pixel for pixel), and it is as fast as before.
+
+**Faster**
+- After a change, no light point is computed twice in the same pass.
+- With `--shade-all` or another number of samples than usual, the shader for it is compiled from the start: 4 to 9 seconds less waiting in two test scenes.
+
+**Mended too**
+- `--debug id` without `--exr` wrote outside its buffer.
+
 **Not tested yet:** the Blender add-on (it does not use these switches), upright pictures, glass with large movement.
 
 Without these switches, a lens shift or a lamp with Max Bounces 0, every picture should stay as in 0.1.3, apart from the black first picture mended above.

@@ -1,67 +1,134 @@
-//! Loops over millions of points on all cores: pick those that pass a test, copy a buffer, compare two, and the checksum of a finished light that the log prints.
-//! They run whenever the light is planned or changed. In: buffers that the chip and the CPU share. Out: the same result however many threads take part.
+//! Loops over millions of points on all cores: pick those that pass a test, copy a light, compare two, and the checksum
+//! that the log prints. The result is the same however many threads take part.
 use super::*;
 
-/// The points two anchors disagree on: buried in one of them, or a channel apart by more than a twelfth (and by `floor`).
-/// With a group of lamps their light, kept apart, counts too, at its greatest strength (`lamps`): else what only a lamp lights would be mixed across a shadow's edge.
-pub(crate) fn far_apart(a: &Buf, b: &Buf, lamps: Option<(&Buf, &Buf)>, n: usize, floor: f32, rel: f32) -> Vec<u32> {
-    if let Some((la, lb)) = lamps {
-        let [a, b, la, lb]: [&[[u16; 4]]; 4] = [a, b, la, lb].map(|x| Gpu::read(x, n));
-        let sum = |x: &[u16; 4], l: &[u16; 4]| { let (x, l) = (half_rgb(x), half_rgb(l)); [x[0] + l[0], x[1] + l[1], x[2] + l[2]] };
-        return par_pick(n, &|i| (a[i] != b[i] || la[i] != lb[i]) && (a[i][3] != b[i][3] || { let (x, y) = (sum(&a[i], &la[i]), sum(&b[i], &lb[i])); (0..3).any(|c| (x[c] - y[c]).abs() > rel * x[c].min(y[c]) + floor) }));
+const THREADS: usize = 12;
+
+/// When two lights of a point count as different.
+#[derive(Clone, Copy)]
+pub(crate) struct Tolerance {
+    /// the difference of a colour, as a share of the smaller one ...
+    pub(crate) relative_share: f32,
+    /// ... and so much on top
+    pub(crate) absolute_floor: f32,
+}
+
+impl Tolerance {
+    fn is_exceeded_by(self, [one_color, other_color]: [[f32; 3]; 2]) -> bool {
+        (0..3).any(|channel| {
+            (one_color[channel] - other_color[channel]).abs()
+                > self.relative_share * one_color[channel].min(other_color[channel]) + self.absolute_floor
+        })
     }
-    let (a, b): (&[[u16; 4]], &[[u16; 4]]) = (Gpu::read(a, n), Gpu::read(b, n));
-    let c = n.div_ceil(12).max(1);
-    std::thread::scope(|s| {
-        let hs: Vec<_> = a.chunks(c).zip(b.chunks(c)).enumerate().map(|(q, (a, b))| s.spawn(move || {
-            a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y && (x[3] != y[3] || { let (x, y) = (half_rgb(x), half_rgb(y)); (0..3).any(|c| (x[c] - y[c]).abs() > rel * x[c].min(y[c]) + floor) })).map(|(i, _)| (q * c + i) as u32).collect::<Vec<u32>>()
-        })).collect();
-        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+}
+
+/// The points on which two light keyframes disagree: buried in one of them alone, or too different. `lamp_lights`: a group of
+/// lamps whose light is kept apart counts too, at its greatest strength; else what only a lamp lights would be mixed
+/// across the edge of a shadow.
+pub(crate) fn points_that_differ(
+    lights: [&GpuBuffer; 2],
+    lamp_lights: Option<[&GpuBuffer; 2]>,
+    point_count: usize,
+    tolerance: Tolerance,
+) -> Vec<u32> {
+    const IS_BURIED: usize = 3; // (the fourth number)
+    let [one_light, other_light] = lights.map(|buffer| Gpu::read_buffer::<[u16; 4]>(buffer, point_count));
+    let Some(lamp_lights) = lamp_lights else {
+        return indices_where(point_count, &|point_index| {
+            let (one_light, other_light) = (&one_light[point_index], &other_light[point_index]);
+            one_light != other_light
+                && (one_light[IS_BURIED] != other_light[IS_BURIED]
+                    || tolerance.is_exceeded_by([one_light, other_light].map(color_from_halves)))
+        });
+    };
+    let [one_lamp_light, other_lamp_light] =
+        lamp_lights.map(|buffer| Gpu::read_buffer::<[u16; 4]>(buffer, point_count));
+    let sum_of_light = |stored_light: &[u16; 4], lamp_lights: &[u16; 4]| {
+        let (stored_light, lamp_lights) = (color_from_halves(stored_light), color_from_halves(lamp_lights));
+        [0, 1, 2].map(|channel| stored_light[channel] + lamp_lights[channel])
+    };
+    indices_where(point_count, &|point_index| {
+        let is_same_light = one_light[point_index] == other_light[point_index]
+            && one_lamp_light[point_index] == other_lamp_light[point_index];
+        !is_same_light
+            && (one_light[point_index][IS_BURIED] != other_light[point_index][IS_BURIED]
+                || tolerance.is_exceeded_by([
+                    sum_of_light(&one_light[point_index], &one_lamp_light[point_index]),
+                    sum_of_light(&other_light[point_index], &other_lamp_light[point_index]),
+                ]))
     })
 }
 
-/// The numbers below n for which f holds, in order, on all cores.
-pub(crate) fn par_pick(n: usize, f: &(dyn Fn(usize) -> bool + Sync)) -> Vec<u32> {
-    let c = n.div_ceil(12).max(1);
-    std::thread::scope(|s| {
-        let hs: Vec<_> = (0..n).step_by(c).map(|a| s.spawn(move || (a..(a + c).min(n)).filter(|&i| f(i)).map(|i| i as u32).collect::<Vec<u32>>())).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>().concat()
+/// The numbers below `count` for which `condition` is true, in order.
+pub(crate) fn indices_where(candidate_count: usize, condition: &(dyn Fn(usize) -> bool + Sync)) -> Vec<u32> {
+    let indices_per_part = candidate_count.div_ceil(THREADS).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..candidate_count)
+            .step_by(indices_per_part)
+            .map(|first_index| {
+                scope.spawn(move || {
+                    (first_index..(first_index + indices_per_part).min(candidate_count))
+                        .filter(|&candidate_index| condition(candidate_index))
+                        .map(|candidate_index| candidate_index as u32)
+                        .collect::<Vec<u32>>()
+                })
+            })
+            .collect();
+        let found_by_part: Vec<_> = parts.into_iter().map(|part| part.join().unwrap()).collect();
+        found_by_part.concat()
     })
 }
 
-/// ... and f on every element with its number.
-pub(crate) fn par_each<T: Send>(v: &mut [T], f: &(dyn Fn(usize, &mut T) + Sync)) {
-    let c = v.len().div_ceil(12).max(1);
-    std::thread::scope(|s| v.chunks_mut(c).enumerate().for_each(|(q, v)| { s.spawn(move || v.iter_mut().enumerate().for_each(|(i, x)| f(q * c + i, x))); }));
-}
-
-/// Copies n 8-byte values between shared buffers, in parallel.
-pub(crate) fn par_copy(dst: &Buf, src: &Buf, n: usize) {
-    let s: &[u64] = Gpu::read(src, n);
-    let c = n.div_ceil(8).max(1);
-    std::thread::scope(|sc| {
-        for (i, x) in s.chunks(c).enumerate() {
-            let d = dst.clone();
-            let d = SendBuf(d);
-            sc.spawn(move || { let d = d; Gpu::write_at(&d.0, i * c, x) });
+/// `change_element` for every element with its number.
+pub(crate) fn for_each_in_parallel<T: Send>(all_elements: &mut [T], change_element: &(dyn Fn(usize, &mut T) + Sync)) {
+    let elements_per_part = all_elements.len().div_ceil(THREADS).max(1);
+    std::thread::scope(|scope| {
+        for (part_index, elements_of_part) in all_elements.chunks_mut(elements_per_part).enumerate() {
+            scope.spawn(move || {
+                let first_index = part_index * elements_per_part;
+                elements_of_part
+                    .iter_mut()
+                    .enumerate()
+                    .for_each(|(index_in_part, element)| change_element(first_index + index_in_part, element));
+            });
         }
     });
 }
 
-pub(crate) struct SendBuf(pub(crate) Buf);
+/// Copies the light of the first points.
+pub(crate) fn copy_stored_light(target_buffer: &GpuBuffer, source_buffer: &GpuBuffer, point_count: usize) {
+    const COPYING_THREADS: usize = 8;
+    /// (a shared Metal buffer; every thread writes its own part)
+    struct SharedBuffer(GpuBuffer);
+    unsafe impl Send for SharedBuffer {}
+    let light_bits: &[u64] = Gpu::read_buffer(source_buffer, point_count);
+    let points_per_part = point_count.div_ceil(COPYING_THREADS).max(1);
+    std::thread::scope(|scope| {
+        for (part_index, light_bits_of_part) in light_bits.chunks(points_per_part).enumerate() {
+            let target_buffer = SharedBuffer(target_buffer.clone());
+            scope.spawn(move || {
+                let target_buffer = target_buffer;
+                Gpu::write_buffer_at(&target_buffer.0, part_index * points_per_part, light_bits_of_part)
+            });
+        }
+    });
+}
 
-// (a shared Metal buffer; every thread writes its own part)
-unsafe impl Send for SendBuf {}
-
-/// A hash of the first n 8-byte values of a buffer (in parallel; the same in every process).
-pub(crate) fn hash_buf(b: &Buf, n: usize) -> u64 {
-    if n == 0 {
+/// A hash of the light of the first points, the same in every process.
+pub(crate) fn hash_of_stored_light(light_buffer: &GpuBuffer, point_count: usize) -> u64 {
+    const PARTS: usize = 16;
+    const HASH_START: u64 = 0xcbf29ce484222325; // (FNV's numbers, with a turn of the bits)
+    let add_to_hash = |hash: u64, &light_bits: &u64| (hash ^ light_bits).wrapping_mul(0x100000001b3).rotate_left(23);
+    if point_count == 0 {
         return 0;
     }
-    let d: &[u64] = Gpu::read(b, n);
-    let parts: Vec<u64> = std::thread::scope(|s| {
-        let hs: Vec<_> = d.chunks(n.div_ceil(16)).map(|c| s.spawn(|| c.iter().fold(0xcbf29ce484222325u64, |a, &x| (a ^ x).wrapping_mul(0x100000001b3).rotate_left(23)))).collect();
-        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    let light_bits: &[u64] = Gpu::read_buffer(light_buffer, point_count);
+    let hashes: Vec<u64> = std::thread::scope(|scope| {
+        let parts: Vec<_> = light_bits
+            .chunks(point_count.div_ceil(PARTS))
+            .map(|part| scope.spawn(move || part.iter().fold(HASH_START, add_to_hash)))
+            .collect();
+        parts.into_iter().map(|part| part.join().unwrap()).collect()
     });
-    parts.iter().fold(n as u64, |a, &x| (a ^ x).wrapping_mul(0x100000001b3).rotate_left(23))
+    hashes.iter().fold(point_count as u64, add_to_hash)
 }

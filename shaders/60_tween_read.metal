@@ -1,127 +1,414 @@
-// --tween draws one picture in 16 in full and takes the pixels of the others from finished pictures, moved along. This file reads those pictures at places between pixels, holds the marks of
-// what a pixel shows (TS_*), and the tables of its highlights. Nothing runs here but the two small functions a ray calls on its way through panes (`fn_thru`, `fn_via`).
+// --tween draws one picture in 16 in full and takes the pixels of the others from finished pictures, moved along. This
+// file reads those pictures at places between pixels, holds the marks of what a pixel shows (SEEN_*), and the tables of
+// its highlights. Nothing runs here but the two small functions that a ray calls on its way through panes
+// (`note_layer`, `note_mirror_way`).
 
-// ------------------------------------------------------------------------------------- pictures between two finished ones (--tween)
-// A frame between two finished ones (A before it, B after it) takes each pixel from both, moved along by the exact motion of the surface it shows. Where the two agree the
-// pixel is their mean, weighted by time; the others are drawn as always. `tween` fetches the two colours, `tween_test` compares them, `tween_mask_x/_y` widen the mask to
-// what the drawing of a pixel reads around it.
+// Pictures between two finished ones (--tween). A picture between two finished ones takes each pixel from both, moved
+// along by the exact motion of the surface it shows. Where the two agree the pixel is their mean, weighted by time; the
+// others are drawn as always. `tween` fetches the two colours, `tween_test` compares them, `tween_mask_x` and
+// `tween_mask_y` widen the mask to what the drawing of a pixel reads around it.
 #if ZN_PART != 2
-struct TwCam { float4 pos, x, y, z; };      // x, y: unit axis, w: the picture's width and height at distance 1; pos.w, z.w: the shift along them
-struct TwE { float we; uint ends, two; float pane2; };      // we: how far between the group's two ends; ends: 1 they are not the two pictures beside this one
-struct TwP { float wb, hi, lo, spread, lo2, taps, sharp, pane, ends, sharp1, same, bound; };
-inline float2 tw_px(TwCam c, float3 P, uint2 size, thread float& depth) {
-    float3 v = P - c.pos.xyz; depth = dot(v, c.z.xyz);
-    return float2((dot(v, c.x.xyz) / depth - c.pos.w) / c.x.w + 0.5f, 0.5f - (dot(v, c.y.xyz) / depth - c.z.w) / c.y.w) * float2(size);
+// right, up: unit axes, .w: the picture's width and height at distance 1; place.w, forward.w: the shift along them
+struct PictureCamera {
+    float4 place, right, up, forward;
+};
+
+// way: how far between the group's two ends. compares_ends: 1 they are not the two pictures beside this one. rules,
+// bits: 1 panes are kept as two layers, 2 something changes unevenly, 4 the picture before this one starts the group, 8
+// the one after it ends it, 16 linear pictures too. In the order of `group_settings` (src/render/draw_between.rs).
+struct GroupSettings {
+    float time_share;
+    uint compares_ends, rule_bits;
+    float layers_limit;
+};
+
+struct BlendSettings {
+    float time_share, pixel_limit, mean_limit, most_spread, detail_limit, test_view, sharpening, strict_limit,
+        ends_limit, ends_sharpening, same_limit, causes_not_drawn;
+};
+
+inline float2 pixel_of_place(PictureCamera camera, float3 place, uint2 size, thread float& depth) {
+    float3 from_camera = place - camera.place.xyz;
+    depth = dot(from_camera, camera.forward.xyz);
+    return float2(
+               (dot(from_camera, camera.right.xyz) / depth - camera.place.w) / camera.right.w + 0.5f,
+               0.5f - (dot(from_camera, camera.up.xyz) / depth - camera.forward.w) / camera.up.w
+           ) *
+        float2(size);
 }
-inline float tw_w(float x) { x = abs(x); if (x < 1e-4f) return 1.0f; if (x >= 3.0f) return 0.0f; float a = M_PI_F * x; return 3.0f * sin(a) * sin(a / 3.0f) / (a * a); }
-// the picture at `p` (pixels, centres at .5): Lanczos over 6 x 6, held within what the four nearest show, a little room given
-// the six weights at once: every sine of the six is one of two angles turned by a fixed step
-inline void tw_six(float f, thread float* w) {
-    if (f < 2e-4f || f > 0.9998f) { for (int i = 0; i < 6; ++i) w[i] = i == (f < 0.5f ? 2 : 3) ? 1.0f : 0.0f; return; }
-    float c1, s1 = sincos(M_PI_F * f, c1), c3, s3 = sincos(M_PI_F * f / 3.0f, c3); (void)c1;
-    const float C[6] = {-0.5f, 0.5f, 1.0f, 0.5f, -0.5f, -1.0f}, S[6] = {-0.8660254f, -0.8660254f, 0.0f, 0.8660254f, 0.8660254f, 0.0f};      // cos, sin of (i - 2) 60 degrees
-    for (int i = 0; i < 6; ++i) { float x = M_PI_F * (float(i - 2) - f); w[i] = 3.0f * ((i & 1) ? s1 : -s1) * (S[i] * c3 - C[i] * s3) / (x * x); }
+
+// The six weights of a Lanczos filter at once: every sine of the six is one of two angles turned by a fixed step.
+inline void six_weights(float subpixel_shift, thread float* weights) {
+    if (subpixel_shift < 2e-4f || subpixel_shift > 0.9998f) {
+        for (int weight_index = 0; weight_index < 6; ++weight_index)
+            weights[weight_index] = weight_index == (subpixel_shift < 0.5f ? 2 : 3) ? 1.0f : 0.0f;
+        return;
+    }
+    float cos_whole, sin_whole = sincos(M_PI_F * subpixel_shift, cos_whole), cos_third,
+                     sin_third = sincos(M_PI_F * subpixel_shift / 3.0f, cos_third);
+    (void)cos_whole;
+    // cos, sin of (number - 2) 60 degrees
+    const float STEP_COS[6] = {-0.5f, 0.5f, 1.0f, 0.5f, -0.5f, -1.0f},
+                STEP_SIN[6] = {-0.8660254f, -0.8660254f, 0.0f, 0.8660254f, 0.8660254f, 0.0f};
+    for (int weight_index = 0; weight_index < 6; ++weight_index) {
+        float lobe_angle = M_PI_F * (float(weight_index - 2) - subpixel_shift);
+        weights[weight_index] = 3.0f * ((weight_index & 1) ? sin_whole : -sin_whole) *
+            (STEP_SIN[weight_index] * cos_third - STEP_COS[weight_index] * sin_third) / (lobe_angle * lobe_angle);
+    }
 }
-float3 tw_fetch(device const uchar4* src, float2 p, uint2 size) {
-    p -= 0.5f; float2 f0 = floor(p), f = p - f0; int2 b = int2(f0);
-    if (all(min(f, 1.0f - f) < 0.004f)) { int2 q = clamp(int2(rint(p)), int2(0), int2(size) - 1); return float3(src[q.y * int(size.x) + q.x].rgb); }
-    float wx[6], wy[6], sx = 0.0f, sy = 0.0f; tw_six(f.x, wx); tw_six(f.y, wy); for (int i = 0; i < 6; ++i) { sx += wx[i]; sy += wy[i]; }
-    float3 s = 0.0f; half3 lo = 256.0h, hi = -1.0h; int xs[6]; for (int x = 0; x < 6; ++x) xs[x] = clamp(b.x + x - 2, 0, int(size.x) - 1);
-    for (int y = 0; y < 6; ++y) { float3 r = 0.0f; device const uchar4* row = src + clamp(b.y + y - 2, 0, int(size.y) - 1) * int(size.x); for (int x = 0; x < 6; ++x) {
-        half3 c = half3(row[xs[x]].rgb); r += float3(c) * wx[x];
-        if (x >= 1 && x <= 4 && y >= 1 && y <= 4) { lo = min(lo, c); hi = max(hi, c); } } s += r * wy[y]; }
-    return clamp(s / (sx * sy), float3(lo), float3(hi));
+
+float3 read_picture(device const uchar4* picture, float2 place, uint2 size) {
+    place -= 0.5f;
+    float2 whole_place = floor(place), subpixel_shift = place - whole_place;
+    int2 corner = int2(whole_place);
+    if (all(min(subpixel_shift, 1.0f - subpixel_shift) < 0.004f)) {
+        int2 nearest = clamp(int2(rint(place)), int2(0), int2(size) - 1);
+        return float3(picture[nearest.y * int(size.x) + nearest.x].rgb);
+    }
+    float weights_x[6], weights_y[6], sum_x = 0.0f, sum_y = 0.0f;
+    six_weights(subpixel_shift.x, weights_x);
+    six_weights(subpixel_shift.y, weights_y);
+    for (int weight_index = 0; weight_index < 6; ++weight_index) {
+        sum_x += weights_x[weight_index];
+        sum_y += weights_y[weight_index];
+    }
+    float3 sum = 0.0f;
+    half3 lowest_color = 256.0h, highest_color = -1.0h;
+    int pixel_columns[6];
+    for (int x = 0; x < 6; ++x)
+        pixel_columns[x] = clamp(corner.x + x - 2, 0, int(size.x) - 1);
+    for (int y = 0; y < 6; ++y) {
+        float3 row_sum = 0.0f;
+        device const uchar4* row = picture + clamp(corner.y + y - 2, 0, int(size.y) - 1) * int(size.x);
+        for (int x = 0; x < 6; ++x) {
+            half3 color = half3(row[pixel_columns[x]].rgb);
+            row_sum += float3(color) * weights_x[x];
+            if (x >= 1 && x <= 4 && y >= 1 && y <= 4) {
+                lowest_color = min(lowest_color, color);
+                highest_color = max(highest_color, color);
+            }
+        }
+        sum += row_sum * weights_y[y];
+    }
+    return clamp(sum / (sum_x * sum_y), float3(lowest_color), float3(highest_color));
 }
-// a finished picture's panes as two layers in linear light, `keep`: 2 x half4 a pixel, what lies behind the pane (with all but the mirror images) and the mirror images; w: 1 there is
-// such a pair. Kept as square roots, for thin dark lines read between pixels keep their weight as in the picture itself, not in linear light. Read as `tw_fetch` does, from the pixels that have one; the four nearest must
-float3 tw_layer(device const half4* keep, uint which, float2 p, uint2 size, thread bool& ok) {
-    p -= 0.5f; float2 f0 = floor(p), f = p - f0; int2 b = int2(f0); float wx[6], wy[6]; tw_six(f.x, wx); tw_six(f.y, wy);
-    float3 s = 0.0f, lo = 1e9f, hi = -1e9f; float n = 0.0f;
-    for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x) {
-        int2 q = clamp(b + int2(x - 2, y - 2), int2(0), int2(size) - 1); half4 c = keep[2u * (uint(q.y) * size.x + uint(q.x)) + which]; bool near = x >= 2 && x <= 3 && y >= 2 && y <= 3; float w = wx[x] * wy[y];
-        if (c.w < 0.5h) { if (near && abs(w) > 0.01f) ok = false; continue; }
-        s += w * float3(c.rgb); n += w; if (x >= 1 && x <= 4 && y >= 1 && y <= 4) { lo = min(lo, float3(c.rgb)); hi = max(hi, float3(c.rgb)); } }
-    if (n < 0.5f) { ok = false; return 0.0f; }
-    s = clamp(s / n, lo, hi); return s * s;
+
+// A finished picture's panes are kept as two layers in linear light, `layers`: 2 x half4 a pixel, what lies behind the
+// pane (with all but the mirror images) and the mirror images; .w: 1 there is such a pair. They are kept as square
+// roots: thin dark lines read between pixels so keep their weight as in the picture itself, not in linear light. This
+// reads one layer as `read_picture` does, from the pixels that have one; the four nearest must.
+float3 read_layer(device const half4* layers, uint layer_index, float2 place, uint2 size, thread bool& is_usable) {
+    place -= 0.5f;
+    float2 whole_place = floor(place), subpixel_shift = place - whole_place;
+    int2 corner = int2(whole_place);
+    float weights_x[6], weights_y[6];
+    six_weights(subpixel_shift.x, weights_x);
+    six_weights(subpixel_shift.y, weights_y);
+    float3 sum = 0.0f, lowest_color = 1e9f, highest_color = -1e9f;
+    float weight_sum = 0.0f;
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 6; ++x) {
+            int2 pixel = clamp(corner + int2(x - 2, y - 2), int2(0), int2(size) - 1);
+            half4 texel = layers[2u * (uint(pixel.y) * size.x + uint(pixel.x)) + layer_index];
+            bool is_near = x >= 2 && x <= 3 && y >= 2 && y <= 3;
+            float weight = weights_x[x] * weights_y[y];
+            if (texel.w < 0.5h) {
+                if (is_near && abs(weight) > 0.01f) is_usable = false;
+                continue;
+            }
+            sum += weight * float3(texel.rgb);
+            weight_sum += weight;
+            if (x >= 1 && x <= 4 && y >= 1 && y <= 4) {
+                lowest_color = min(lowest_color, float3(texel.rgb));
+                highest_color = max(highest_color, float3(texel.rgb));
+            }
+        }
+    if (weight_sum < 0.5f) {
+        is_usable = false;
+        return 0.0f;
+    }
+    sum = clamp(sum / weight_sum, lowest_color, highest_color);
+    return sum * sum;
 }
-// both layers at p
-void tw_pair(device const half4* keep, float2 p, uint2 size, thread bool& ok, thread float3& B, thread float3& M) {
-    p -= 0.5f; float2 f0 = floor(p), f = p - f0; int2 b = int2(f0); float wx[6], wy[6]; tw_six(f.x, wx); tw_six(f.y, wy); float n = 0.0f; B = 0.0f; M = 0.0f; float3 lb = 1e9f, hb = -1e9f, lm = 1e9f, hm = -1e9f;
-    for (int y = 0; y < 6; ++y) for (int x = 0; x < 6; ++x) {
-        int2 q = clamp(b + int2(x - 2, y - 2), int2(0), int2(size) - 1); uint k = 2u * (uint(q.y) * size.x + uint(q.x)); half4 c = keep[k]; bool near = x >= 2 && x <= 3 && y >= 2 && y <= 3; float w = wx[x] * wy[y];
-        if (c.w < 0.5h) { if (near && abs(w) > 0.01f) ok = false; continue; }
-        float3 c0 = float3(c.rgb), c1 = float3(keep[k + 1u].rgb); B += w * c0; M += w * c1; n += w; if (x >= 1 && x <= 4 && y >= 1 && y <= 4) { lb = min(lb, c0); hb = max(hb, c0); lm = min(lm, c1); hm = max(hm, c1); } }
-    if (n < 0.5f) { ok = false; return; }
-    B = clamp(B / n, lb, hb); M = clamp(M / n, lm, hm); B *= B; M *= M;
+
+// both layers at `place`
+void read_both_layers(
+    device const half4* layers, float2 place, uint2 size, thread bool& is_usable, thread float3& color_behind,
+    thread float3& mirrored_color
+) {
+    place -= 0.5f;
+    float2 whole_place = floor(place), subpixel_shift = place - whole_place;
+    int2 corner = int2(whole_place);
+    float weights_x[6], weights_y[6];
+    six_weights(subpixel_shift.x, weights_x);
+    six_weights(subpixel_shift.y, weights_y);
+    float weight_sum = 0.0f;
+    color_behind = 0.0f;
+    mirrored_color = 0.0f;
+    float3 lowest_behind = 1e9f, highest_behind = -1e9f, lowest_mirrored = 1e9f, highest_mirrored = -1e9f;
+    for (int y = 0; y < 6; ++y)
+        for (int x = 0; x < 6; ++x) {
+            int2 pixel = clamp(corner + int2(x - 2, y - 2), int2(0), int2(size) - 1);
+            uint texel_index = 2u * (uint(pixel.y) * size.x + uint(pixel.x));
+            half4 texel = layers[texel_index];
+            bool is_near = x >= 2 && x <= 3 && y >= 2 && y <= 3;
+            float weight = weights_x[x] * weights_y[y];
+            if (texel.w < 0.5h) {
+                if (is_near && abs(weight) > 0.01f) is_usable = false;
+                continue;
+            }
+            float3 behind_here = float3(texel.rgb), mirrored_here = float3(layers[texel_index + 1u].rgb);
+            color_behind += weight * behind_here;
+            mirrored_color += weight * mirrored_here;
+            weight_sum += weight;
+            if (x >= 1 && x <= 4 && y >= 1 && y <= 4) {
+                lowest_behind = min(lowest_behind, behind_here);
+                highest_behind = max(highest_behind, behind_here);
+                lowest_mirrored = min(lowest_mirrored, mirrored_here);
+                highest_mirrored = max(highest_mirrored, mirrored_here);
+            }
+        }
+    if (weight_sum < 0.5f) {
+        is_usable = false;
+        return;
+    }
+    color_behind = clamp(color_behind / weight_sum, lowest_behind, highest_behind);
+    mirrored_color = clamp(mirrored_color / weight_sum, lowest_mirrored, highest_mirrored);
+    color_behind *= color_behind;
+    mirrored_color *= mirrored_color;
 }
-// what the middle of a pixel shows, panes passed: object, triangle, depth, marks (TS_*). Behind the picture's pixels a second table, 8 bytes each: what a mirroring first
-// surface shows there, its object and the depth of its mirror image. `mir`: the rest of the mirrored place, for this picture alone: triangle, place in it, mirroring object and triangle
-#define TS_PANE 1u
-#define TS_SUNASK 2u       // (asked of one pixel in 2 x 2: does it face the sun, does it see it; which lamps light it, and in a table of their own which of them it sees)
-#define TS_LAMPASK 8u
-#define TS_VEIL 256u      // the first surface is half clear and has a colour of its own: two things at once, each with its own motion
-#define TS_STRONG 4u      // a fifth and more of its light is the mirror image
-#define TS_PURE 1024u     // nothing but a mirror: no colour of its own, nothing behind it
-#define TS_CURVE 512u     // it mirrors, but is no flat face: no motion of its mirror image is known
-#define TS_MIR 32u
-#define TS_ODD 64u        // something seen, looked through or mirrored here changes its look unevenly: drawn
-#define TS_THROUGH(w) ((w) >> 13)      // which layers it looks through to get there (0: none)
-#define TS_ODDMIR 128u    // it is the mirror image that does
+
+// What the middle of a pixel shows, panes passed: object, triangle, depth, marks (SEEN_*). Behind the picture's pixels
+// a second table, 8 bytes each: what a mirroring first surface shows there, its object and the depth of its mirror
+// image. `mirror_hits` holds the rest of the mirrored place, for this picture alone: triangle, place in it, mirroring
+// object and triangle.
+#define SEEN_PANE 1u
+// (asked of one pixel in 2 x 2: does it face the sun, does it see it; which lamps light it, and in a table of their own
+// which of them it sees)
+#define SEEN_SUN_ASKED 2u
+#define SEEN_LAMP_ASKED 8u
+// the first surface is half clear and has a colour of its own: two things at once, each with its own motion
+#define SEEN_VEIL 256u
+#define SEEN_STRONG_MIRROR 4u   // a fifth and more of its light is the mirror image
+#define SEEN_PURE_MIRROR 1024u  // nothing but a mirror: no colour of its own, nothing behind it
+#define SEEN_CURVED_MIRROR 512u // it mirrors, but is no flat face: no motion of its mirror image is known
+#define SEEN_MIRROR 32u
+#define SEEN_UNEVEN_CHANGE 64u // something seen, looked through or mirrored here changes its look unevenly: drawn
+#define LAYERS_OF_MARKS(w) ((w) >> 13) // which layers it looks through to get there (0: none)
+#define SEEN_UNEVEN_CHANGE_IN_MIRROR 128u        // it is the mirror image that does
+
 // (a round thing shaded smooth is not flat, not even in the middle of its faces, where its normal is the face's)
-inline bool tw_flat(thread const Scn& S, Hit h) { GMesh M = S.mesh[S.inst[h.inst].mesh]; uint k = M.idx_off + h.prim * 3u; float3 a = normalize(float3(S.nrm[M.vtx_off + S.idx[k]])), b = normalize(float3(S.nrm[M.vtx_off + S.idx[k + 1u]])), c = normalize(float3(S.nrm[M.vtx_off + S.idx[k + 2u]])); return min(dot(a, b), dot(a, c)) > 0.9999f; }
-inline bool tw_clear(thread const Scn& S, Hit h, float3 o, float3 d) { GInst I = S.inst[h.inst]; GMat m = S.mat[mat_index(S, I, S.mesh[I.mesh], h.prim)]; return m.transmission > 0.05f || ((m.flags & MF_CLEAR) && surface(S, h, d, h.t, Look{ h.t * S.F->pixel_angle, float4(o, 1.0f) }).transmission > 0.05f); }
-inline uint tw_odd(constant uint* odd, uint inst) { if (odd[0] > 32u) return TS_ODD; for (uint i = 0; i < odd[0]; ++i) if (odd[1u + i] == inst) return TS_ODD; return 0u; }      // (their number, then the first 32; from odd + 33 in the same way what moves: seen in a mirror it counts too, for the panes behind the first show it a little beside)
-// does the way from o along d (to tmax) cross one of the boxes in which something moves in this group of pictures? Only there a shadow can come and go
-inline bool tw_crosses(constant float4* box, uint n, float3 o, float3 d, float tmax) {
-    float3 r = 1.0f / select(d, float3(1e-9f), abs(d) < 1e-9f);
-    for (uint i = 0; i < n; ++i) { float3 a = (box[2u * i].xyz - o) * r, b = (box[2u * i + 1u].xyz - o) * r, lo = min(a, b), hi = max(a, b); if (max(max3(lo.x, lo.y, lo.z), 0.0f) <= min(min3(hi.x, hi.y, hi.z), tmax)) return true; }
+inline bool is_flat_here(thread const Scene& scene, Hit hit) {
+    MeshRecord mesh = scene.meshes[scene.objects[hit.instance_index].mesh_index];
+    uint first_index = mesh.first_index + hit.triangle_index * 3u;
+    float3 normal_a = normalize(float3(scene.normals[mesh.first_vertex + scene.indices[first_index]])),
+           normal_b = normalize(float3(scene.normals[mesh.first_vertex + scene.indices[first_index + 1u]])),
+           normal_c = normalize(float3(scene.normals[mesh.first_vertex + scene.indices[first_index + 2u]]));
+    return min(dot(normal_a, normal_b), dot(normal_a, normal_c)) > 0.9999f;
+}
+
+inline bool is_clear_here(thread const Scene& scene, Hit hit, float3 origin, float3 direction) {
+    InstanceRecord object = scene.objects[hit.instance_index];
+    MaterialRecord material = scene.materials[material_index(
+        scene, object, scene.meshes[object.mesh_index], hit.triangle_index
+    )];
+    return material.transmission > 0.05f ||
+        ((material.flags & MF_LETS_VIEW_THROUGH) &&
+         surface_at(
+             scene, hit, direction, hit.distance, RayView{hit.distance * scene.frame->pixel_angle, float4(origin, 1.0f)}
+         )
+                 .transmission > 0.05f);
+}
+
+// (`odd_objects`: their number, then the first 32; from entry 33 on in the same way what moves: seen in a mirror it
+// counts too, for the panes behind the first show it a little beside)
+inline uint mark_if_odd(constant uint* odd_objects, uint object_index) {
+    if (odd_objects[0] > 32u) return SEEN_UNEVEN_CHANGE;
+    for (uint odd_index = 0; odd_index < odd_objects[0]; ++odd_index)
+        if (odd_objects[1u + odd_index] == object_index) return SEEN_UNEVEN_CHANGE;
+    return 0u;
+}
+
+// Does the way from `origin` along `direction` (up to `farthest`) cross one of the boxes in which something moves in
+// this group of pictures? Only there a shadow can come and go.
+inline bool crosses_box(constant float4* boxes, uint box_count, float3 origin, float3 direction, float farthest) {
+    float3 inverse_direction = 1.0f / select(direction, float3(1e-9f), abs(direction) < 1e-9f);
+    for (uint box_index = 0; box_index < box_count; ++box_index) {
+        float3 to_low = (boxes[2u * box_index].xyz - origin) * inverse_direction,
+               to_high = (boxes[2u * box_index + 1u].xyz - origin) * inverse_direction,
+               enter_distances = min(to_low, to_high),
+               leave_distances = max(to_low, to_high);
+        if (max(max3(enter_distances.x, enter_distances.y, enter_distances.z),
+            0.0f) <= min(min3(leave_distances.x, leave_distances.y, leave_distances.z), farthest))
+            return true;
+    }
     return false;
 }
-// Behind those two tables a third, a number a pixel: how many levels on the screen the lamps' and the sun's highlights add there (without their shadows); and a fourth, four
-// words for each 2 x 2 pixels: what is asked for, a bit for each lamp and the last one for the sun, and how much of its light comes through, 0 to 7, in three more words of such bits
-inline device float* tw_glint(device uint4* s, uint n) { return reinterpret_cast<device float*>(s + n) + 2u * n; }
-inline device const float* tw_glint(device const uint4* s, uint n) { return reinterpret_cast<device const float*>(s + n) + 2u * n; }
-inline float tw_glint9(device const uint4* s, int2 p, uint2 size) { device const float* g = tw_glint(s, size.x * size.y); float v = 0.0f; for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) { int2 q = clamp(p + int2(x, y), int2(0), int2(size) - 1); v += g[uint(q.y) * size.x + uint(q.x)]; } return v / 9.0f; }
-inline uint tw_cell(uint2 p, uint2 size) { return (p.y >> 1) * ((size.x + 1u) >> 1) + (p.x >> 1); }
-inline device const uint4* tw_lamps(device const uint4* s, uint2 size) { uint n = size.x * size.y; return reinterpret_cast<device const uint4*>(tw_glint(s, n) + ((n + 3u) & ~3u)); }
-inline void tw_note(thread uint4& t, uint k, float3 v) { uint l = uint(rint(7.0f * saturate(max3(v.x, v.y, v.z)))); t.x |= 1u << k; t.y |= (l & 1u) << k; t.z |= ((l >> 1) & 1u) << k; t.w |= (l >> 2) << k; }
-float tw_shine(thread const Scn& S, constant Frame& F, instance_acceleration_structure as, texture3d<float> lut, thread const Surf& s, Hit h, float3 d, float3 sun) {
-    if (s.lobe == LOBE_DIFFUSE) return 0.0f;
-    float f0d = (s.ior - 1.0f) / (s.ior + 1.0f); f0d *= f0d * 2.0f * s.spec; float3 f0 = s.lobe == LOBE_PRINCIPLED ? mix(float3(f0d), s.base, s.metallic) : s.base, f90 = s.lobe == LOBE_PRINCIPLED ? float3(1.0f) : f0, H = 0.0f, D = 0.0f;
-    float rs = max(s.rough, 0.08f); float3 diffw = (1.0f - s.transmission) * (1.0f - s.metallic) * s.base * (s.lobe == LOBE_PRINCIPLED ? 1.0f : 0.0f);
-    if (fl(F) & F_SUN) { float c = dot(s.N, sun); if (c > 0.0f && dot(s.Ng, sun) > 0.0f) { H += F.sun_irr.rgb * c * ggx_spec(s.N, -d, sun, rs, f0, f90); D += F.sun_irr.rgb * c; } }
-    float3 L, vis; float so; uint nl = min(F.nlights, 31u);      // (first those that can glint, the wide lamps only where one does)
-    for (uint k = 0; k < nl; ++k) if (S.lights[k].p.z <= 0.5f && lamp_type(S.lights[k]) > 1.5f) { float3 e = light_irr(as, S, S.lights[k], s.P, s.N, s.Ng, 1e-4f, float2(0.5f), L, so, float3(1.0f), vis); D += e; if (so > 0.0f) H += e * ggx_spec(s.N, -d, L, rs, f0, f90); }
-    H *= s.bsdf; if (max3(H.x, H.y, H.z) < 1e-4f) return 0.0f;
-    for (uint k = 0; k < nl; ++k) if (S.lights[k].p.z <= 0.5f && lamp_type(S.lights[k]) < 1.5f) D += light_irr(as, S, S.lights[k], s.P, s.N, s.Ng, 1e-4f, float2(0.5f), L, so, float3(1.0f), vis);
-    if (fl(F) & F_CACHE) D += cache_at(S, h.inst, h.prim, h.bary, h.front);
-    D *= s.bsdf * diffw / PI; float3 v = view_transform(F, lut, D + H) - view_transform(F, lut, D); return 255.0f * max3(v.x, v.y, v.z);
+
+// Behind those two tables a third, a number a pixel: how many levels on the screen the lamps' and the sun's highlights
+// add there (without their shadows); and a fourth, four words for each 2 x 2 pixels: what is asked for, a bit for each
+// lamp and the last one for the sun, and how much of its light comes through, 0 to 7, in three more words of such bits
+inline device float* highlights_of(device uint4* seen, uint pixel_count) {
+    return reinterpret_cast<device float*>(seen + pixel_count) + 2u * pixel_count;
 }
+
+inline device const float* highlights_of(device const uint4* seen, uint pixel_count) {
+    return reinterpret_cast<device const float*>(seen + pixel_count) + 2u * pixel_count;
+}
+
+inline float highlight_around(device const uint4* seen, int2 pixel, uint2 size) {
+    device const float* highlight_of_pixel = highlights_of(seen, size.x * size.y);
+    float sum = 0.0f;
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x) {
+            int2 neighbour = clamp(pixel + int2(x, y), int2(0), int2(size) - 1);
+            sum += highlight_of_pixel[uint(neighbour.y) * size.x + uint(neighbour.x)];
+        }
+    return sum / 9.0f;
+}
+
+inline uint block_of_pixel(uint2 pixel, uint2 size) {
+    return (pixel.y >> 1) * ((size.x + 1u) >> 1) + (pixel.x >> 1);
+}
+
+inline device const uint4* answers_of(device const uint4* seen, uint2 size) {
+    uint pixel_count = size.x * size.y;
+    return reinterpret_cast<device const uint4*>(highlights_of(seen, pixel_count) + ((pixel_count + 3u) & ~3u));
+}
+
+inline void note_answer(thread uint4& answers, uint answer_bit, float3 passed) {
+    uint visibility_level = uint(rint(7.0f * saturate(max3(passed.x, passed.y, passed.z))));
+    answers.x |= 1u << answer_bit;
+    answers.y |= (visibility_level & 1u) << answer_bit;
+    answers.z |= ((visibility_level >> 1) & 1u) << answer_bit;
+    answers.w |= (visibility_level >> 2) << answer_bit;
+}
+
+float highlight_levels(
+    thread const Scene& scene, constant FrameRecord& frame, instance_acceleration_structure structure,
+    texture3d<float> color_table, thread const Surface& surface, Hit hit, float3 direction, float3 to_sun
+) {
+    if (surface.lobe == LOBE_DIFFUSE) return 0.0f;
+    float f0_dielectric = (surface.ior - 1.0f) / (surface.ior + 1.0f);
+    f0_dielectric *= f0_dielectric * 2.0f * surface.specular;
+    float3 reflected_ahead = surface.lobe == LOBE_PRINCIPLED
+        ? mix(float3(f0_dielectric), surface.base_color, surface.metallic)
+        : surface.base_color,
+           reflected_at_rim = surface.lobe == LOBE_PRINCIPLED ? float3(1.0f) : reflected_ahead, highlights = 0.0f,
+           other_light = 0.0f;
+    float roughness = max(surface.roughness, 0.08f);
+    float3 diffuse_color = (1.0f - surface.transmission) * (1.0f - surface.metallic) * surface.base_color *
+        (surface.lobe == LOBE_PRINCIPLED ? 1.0f : 0.0f);
+    if (flags_of(frame) & F_SUN) {
+        float cos_sun = dot(surface.normal, to_sun);
+        if (cos_sun > 0.0f && dot(surface.face_normal, to_sun) > 0.0f) {
+            highlights += frame.sun_irradiance.rgb * cos_sun *
+                ggx_highlight(surface.normal, -direction, to_sun, roughness, reflected_ahead, reflected_at_rim);
+            other_light += frame.sun_irradiance.rgb * cos_sun;
+        }
+    }
+    // (first those that can glint, the wide lamps only where one does)
+    float3 to_lamp, visibility;
+    float has_highlight;
+    uint lamp_count = min(frame.lamp_count, 31u);
+    for (uint lamp_index = 0; lamp_index < lamp_count; ++lamp_index)
+        if (scene.lamps[lamp_index].slot_area_and_cutoff.z <= 0.5f && kind_of_lamp(scene.lamps[lamp_index]) > 1.5f) {
+            float3 light = light_of_lamp(
+                structure, scene, scene.lamps[lamp_index], surface.place, surface.normal, surface.face_normal, 1e-4f,
+                float2(0.5f), to_lamp, has_highlight, float3(1.0f), visibility
+            );
+            other_light += light;
+            if (has_highlight > 0.0f)
+                highlights += light *
+                    ggx_highlight(surface.normal, -direction, to_lamp, roughness, reflected_ahead, reflected_at_rim);
+        }
+    highlights *= surface.surface_weight;
+    if (max3(highlights.x, highlights.y, highlights.z) < 1e-4f) return 0.0f;
+    for (uint lamp_index = 0; lamp_index < lamp_count; ++lamp_index)
+        if (scene.lamps[lamp_index].slot_area_and_cutoff.z <= 0.5f && kind_of_lamp(scene.lamps[lamp_index]) < 1.5f)
+            other_light += light_of_lamp(
+                structure, scene, scene.lamps[lamp_index], surface.place, surface.normal, surface.face_normal, 1e-4f,
+                float2(0.5f), to_lamp, has_highlight, float3(1.0f), visibility
+            );
+    if (flags_of(frame) & F_STORED_LIGHT)
+        other_light += stored_light_at(scene, hit.instance_index, hit.triangle_index, hit.bary, hit.is_front);
+    other_light *= surface.surface_weight * diffuse_color / PI;
+    float3 display_change =
+        view_transform(frame, color_table, other_light + highlights) - view_transform(frame, color_table, other_light);
+    return 255.0f * max3(display_change.x, display_change.y, display_change.z);
+}
+
 // (the boxes, each as much larger as a rough mirror's lobe has spread on its way to it)
-inline bool tw_meets(constant float4* box, uint n, float3 o, float3 d, float spread) {
-    float3 r = 1.0f / select(d, float3(1e-9f), abs(d) < 1e-9f);
-    for (uint i = 0; i < n; ++i) { float3 l = box[2u * i].xyz, h = box[2u * i + 1u].xyz, g = spread * (length(0.5f * (l + h) - o)); l -= g; h += g; float3 a = (l - o) * r, b = (h - o) * r, lo = min(a, b), hi = max(a, b); if (max(max3(lo.x, lo.y, lo.z), 0.0f) <= min3(hi.x, hi.y, hi.z)) return true; }
+inline bool meets_grown_box(
+    constant float4* boxes, uint box_count, float3 origin, float3 direction, float cone_spread
+) {
+    float3 inverse_direction = 1.0f / select(direction, float3(1e-9f), abs(direction) < 1e-9f);
+    for (uint box_index = 0; box_index < box_count; ++box_index) {
+        float3 box_low = boxes[2u * box_index].xyz, box_high = boxes[2u * box_index + 1u].xyz,
+               box_growth = cone_spread * (length(0.5f * (box_low + box_high) - origin));
+        box_low -= box_growth;
+        box_high += box_growth;
+        float3 to_low = (box_low - origin) * inverse_direction, to_high = (box_high - origin) * inverse_direction,
+            enter_distances = min(to_low, to_high),
+               leave_distances = max(to_low, to_high);
+        if (max(max3(enter_distances.x, enter_distances.y, enter_distances.z), 0.0f) <= min3(leave_distances.x,
+            leave_distances.y, leave_distances.z)) return true;
+    }
     return false;
 }
-// What lies along the way to the surface that shows (`thru`) or along its mirror ray (`via`). It asks with intersection functions, not with an intersection query: one query in a kernel slows all of its rays (1_scene, `Fns`).
-// The sums do not depend on the order in which the triangles come
-inline uint tw_hash(uint i) { uint k = (i + 1u) * 2654435761u; return (k ^ (k >> 15)) * 2246822519u; }
-struct ThruP { constant Frame* F; constant uint* odd; uint mark, sum, n; uint inst[8], prim[8]; float t[8]; };      // (the first eight layers it meets: each mirrors what moves in its own place)
-[[intersection(triangle, triangle_data, instancing)]] bool fn_thru(FN_ARGS, ray_data ThruP& p [[payload]]) {
-    Scn S = scene_of(p.F); uint i = S.gobj[S.tbase[iid] + gid]; p.mark = p.mark | tw_odd(p.odd, i);
-#ifdef ZN_BEND
-    if (bends(S, i, pr)) p.mark = p.mark | TS_ODD;
+
+// What lies along the way to the surface that shows (`note_layer`) or along its mirror ray (`note_mirror_way`). It asks
+// with intersection functions, not with an intersection query: one query in a kernel slows all of its rays (10_records,
+// `HitFunctions`). The sums do not depend on the order in which the triangles come.
+inline uint hash_of_object(uint object_index) {
+    uint mixed_hash = (object_index + 1u) * 2654435761u;
+    return (mixed_hash ^ (mixed_hash >> 15)) * 2246822519u;
+}
+
+// (the first eight layers it meets: each mirrors what moves in its own place)
+struct LayersOnWay {
+    constant FrameRecord* frame;
+    constant uint* odd_objects;
+    uint marks, hash_of_layers_sum, count;
+    uint objects[8], triangles[8];
+    float distances[8];
+};
+
+[[intersection(triangle, triangle_data, instancing)]] bool
+note_layer(HIT_ARGUMENTS, ray_data LayersOnWay& layers_on_way [[payload]]) {
+    Scene scene = scene_of_frame(layers_on_way.frame);
+    uint object_index = scene.object_of_geometry[scene.first_geometry[placed] + geometry];
+    layers_on_way.marks = layers_on_way.marks | mark_if_odd(layers_on_way.odd_objects, object_index);
+#ifdef ZN_SOLID_GLASS
+    if (bends_light(scene, object_index, triangle_index)) layers_on_way.marks =
+        layers_on_way.marks | SEEN_UNEVEN_CHANGE;
 #endif
-    p.sum = p.sum + tw_hash(i);
-    uint n = p.n; if (n < 8u) { p.inst[n] = i; p.prim[n] = pr; p.t[n] = t; p.n = n + 1u; }
+    layers_on_way.hash_of_layers_sum = layers_on_way.hash_of_layers_sum + hash_of_object(object_index);
+    uint count = layers_on_way.count;
+    if (count < 8u) {
+        layers_on_way.objects[count] = object_index;
+        layers_on_way.triangles[count] = triangle_index;
+        layers_on_way.distances[count] = distance;
+        layers_on_way.count = count + 1u;
+    }
     return false;
 }
-struct ViaP { constant Frame* F; constant uint* odd; uint ask, mark, sum; };
-[[intersection(triangle, triangle_data, instancing)]] bool fn_via(FN_ARGS, ray_data ViaP& p [[payload]]) {
-    Scn S = scene_of(p.F); uint i = S.gobj[S.tbase[iid] + gid];
-    if (tw_odd(p.odd, i)) p.mark = p.mark | TS_ODD | TS_ODDMIR;
-    if ((p.ask & 4u) && tw_odd(p.odd + 33, i)) p.mark = p.mark | TS_ODDMIR;
-    p.sum = p.sum + tw_hash(i);
+
+struct MirrorWay {
+    constant FrameRecord* frame;
+    constant uint* odd_objects;
+    uint rule_bits, marks, hash_of_layers_sum;
+};
+
+[[intersection(triangle, triangle_data, instancing)]] bool
+note_mirror_way(HIT_ARGUMENTS, ray_data MirrorWay& mirror_way [[payload]]) {
+    Scene scene = scene_of_frame(mirror_way.frame);
+    uint object_index = scene.object_of_geometry[scene.first_geometry[placed] + geometry];
+    if (mark_if_odd(mirror_way.odd_objects, object_index)) mirror_way.marks =
+        mirror_way.marks | SEEN_UNEVEN_CHANGE | SEEN_UNEVEN_CHANGE_IN_MIRROR;
+    if ((mirror_way.rule_bits & 4u) && mark_if_odd(mirror_way.odd_objects + 33, object_index))
+        mirror_way.marks = mirror_way.marks | SEEN_UNEVEN_CHANGE_IN_MIRROR;
+    mirror_way.hash_of_layers_sum = mirror_way.hash_of_layers_sum + hash_of_object(object_index);
     return false;
 }
 #endif

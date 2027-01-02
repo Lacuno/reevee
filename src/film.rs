@@ -1,100 +1,198 @@
-//! `reevee film`: a film's shots, each in a process of its own (`reevee render --hold`), so many at once (--at-once) on the GPU. While they render, the next one already reads its
-//! scene, compiles its shaders and prepares what needs no GPU, then waits for its turn: that is most of a shot's start.
-//! Two at once. One shot alone leaves the GPU idle while its CPU part works and between its passes; a second one fills that.
+//! `reevee film`: a film's shots, each in a process of its own (`reevee render --hold`), so many at once on the GPU
+//! (--at-once). While they render, the next one already reads its scene, compiles its shaders and prepares what needs
+//! no GPU, then waits for its turn: that is most of a shot's start. One shot alone leaves the GPU idle while its CPU
+//! part works and between its passes; a second one fills that.
+use crate::disk_full::{DISK_FULL_EXIT_CODE, disk_full_message, is_disk_full};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Instant;
 
-const USAGE: &str = "film: --out DIR [--at-once N] SCENE... [-- render options]";
+const FILM_USAGE: &str = "film: --out DIR [--at-once N] SCENE... [-- render options]";
 
-/// Starts a shot's process; it prepares itself and waits. Its output goes to OUT/SHOT.log.
-fn prepare(scene: &str, out: &Path, more: &[String]) -> Result<(String, Child), String> {
-    let name = Path::new(scene).file_name().ok_or(format!("{scene}: not a scene's folder"))?.to_string_lossy().into_owned();
-    let log = std::fs::File::create(out.join(format!("{name}.log"))).map_err(|e| format!("{name}.log: {e}"))?;
-    let err = log.try_clone().map_err(|e| e.to_string())?;
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let child = Command::new(me).args(["render", "--scene", scene, "--hold", "--out"]).arg(out.join(&name)).args(more).stdin(Stdio::piped()).stdout(log).stderr(err).spawn();
-    Ok((name, child.map_err(|e| format!("{scene}: {e}"))?))
+struct FilmOptions<'a> {
+    output_folder: &'a Path,
+    shots_at_once: usize,
+    scene_folders: &'a [String],
+    /// for every `render`
+    render_options: &'a [String],
 }
 
-/// Two shots at once where there is memory for them. Measured on a finished film (2560x1440, --tween 16): a shot takes up to 16 GB, two and the one being prepared up to 32 GB.
-/// So only from 48 GB on; below that --at-once 2 may still do for smaller pictures or scenes.
-fn usual() -> usize {
-    let said = Command::new("/usr/sbin/sysctl").args(["-n", "hw.memsize"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok());
-    let bytes = said.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
-    if bytes >= 48 << 30 { 2 } else { 1 }
-}
-
-/// A shot whose turn it is. `line` stays open until it is done: when it closes, the shot stops (`room::listen`).
-struct Turn {
-    name: String,
-    since: Instant,
-    _line: ChildStdin,
-}
-
-/// `args`: --out DIR, --at-once N, the scenes' folders, then after `--` options for every `render`. A shot that fails is reported and the film goes on.
-pub fn run(args: &[String]) -> Result<(), String> {
-    let (mine, more) = args.split_at(args.iter().position(|a| a == "--").unwrap_or(args.len()));
-    let [flag, out, scenes @ ..] = mine else { return Err(USAGE.into()) };
-    let (at_once, scenes) = match scenes {
-        [f, n, rest @ ..] if f == "--at-once" => (n.parse::<usize>().ok().filter(|n| *n > 0).ok_or(format!("--at-once: '{n}' is not a number from 1 on"))?, rest),
-        _ => (usual(), scenes),
-    };
-    if flag != "--out" || scenes.is_empty() {
-        return Err(USAGE.into());
-    }
-    // the pictures go to OUT/NAME, NAME being the scene's folder: two of the same name would write over each other
-    let mut names = std::collections::HashSet::new();
-    if let Some(s) = scenes.iter().find(|s| !names.insert(Path::new(s.as_str()).file_name())) {
-        return Err(format!("film: two scene folders have the same name as {s}: rename one, their pictures would go to the same place"));
-    }
-    let (out, more) = (Path::new(out), more.get(1..).unwrap_or(&[]));
-    if more.iter().any(|a| a == "--ahead") {
-        return Err("film: --ahead does not go with a film, nobody fetches its pictures".into());
-    }
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let (start, mut failed) = (Instant::now(), Vec::new());
-    let mut scenes = scenes.iter();
-    let mut next = scenes.next().map(|s| prepare(s, out, more));
-    let mut turns: Vec<Turn> = Vec::new();
-    let (tell, ended) = mpsc::channel::<(String, std::io::Result<ExitStatus>)>();
+/// --out DIR, --at-once N, the scenes' folders, then after `--` options for every `render`. A shot that fails is
+/// reported, and the film goes on.
+pub fn run_film(arguments: &[String]) -> Result<(), String> {
+    let film_options = read_options(arguments)?;
+    let output_folder = film_options.output_folder;
+    std::fs::create_dir_all(output_folder).map_err(|error| format!("{}: {error}", output_folder.display()))?;
+    let started_at = Instant::now();
+    let mut failed_shots = Vec::new();
+    let mut waiting_scenes = film_options.scene_folders.iter();
+    let mut prepare_next = || waiting_scenes.next().map(|scene| prepare_shot(scene, &film_options));
+    let mut next_shot = prepare_next();
+    let mut running_shots: Vec<RunningShot> = Vec::new();
+    let (end_sender, end_receiver) = mpsc::channel::<(String, std::io::Result<ExitStatus>)>();
     loop {
-        while turns.len() < at_once && let Some(shot) = next.take() {
-            match shot {
-                Ok((name, mut child)) => {
-                    // its turn (a process that has already failed takes no line: its exit code tells)
-                    let mut line = child.stdin.take().unwrap();
-                    let _ = line.write_all(b"go\n");
-                    turns.push(Turn { name: name.clone(), since: Instant::now(), _line: line });
-                    let tell = tell.clone();
-                    std::thread::spawn(move || tell.send((name, child.wait())));
+        while running_shots.len() < film_options.shots_at_once
+            && let Some(prepare_result) = next_shot.take()
+        {
+            match prepare_result {
+                Ok(shot) => running_shots.push(start_shot(shot, end_sender.clone())),
+                Err(error) if is_disk_full(output_folder) => {
+                    return Err(format!(
+                        "{} The film stopped: {error}",
+                        disk_full_message(output_folder)
+                    ));
                 }
-                Err(e) if crate::room::full(out) => return Err(crate::room::sentence(out, "(os error 28)") + &format!(" The film stopped: {e}")),
-                Err(e) => {
-                    println!("{e}  FAILED, not started");
-                    failed.push(e);
+                Err(error) => {
+                    println!("{error}  FAILED, not started");
+                    failed_shots.push(error);
                 }
             }
-            next = scenes.next().map(|s| prepare(s, out, more));
+            next_shot = prepare_next();
         }
-        if turns.is_empty() {
+        if running_shots.is_empty() {
             break;
         }
-        let (name, end) = ended.recv().unwrap();
-        let turn = turns.remove(turns.iter().position(|t| t.name == name).unwrap());
-        let end = end.map_err(|e| format!("{name}: {e}"))?;
-        let ok = end.success();
+        let (shot_name, exit_status) = end_receiver.recv().unwrap();
+        let running_index = running_shots
+            .iter()
+            .position(|shot| shot.shot_name == shot_name)
+            .unwrap();
+        let shot = running_shots.remove(running_index);
+        let exit_status = exit_status.map_err(|error| format!("{shot_name}: {error}"))?;
         // (the shots beside it and the one being prepared see their input close when we end, and end too)
-        if end.code() == Some(crate::room::FULL_CODE) || !ok && crate::room::full(out) {
-            return Err(crate::room::sentence(&out.join(&name), "(os error 28)") + " The film stopped at this shot.");
+        if exit_status.code() == Some(DISK_FULL_EXIT_CODE) || !exit_status.success() && is_disk_full(output_folder) {
+            let message = disk_full_message(&output_folder.join(&shot_name));
+            return Err(format!("{message} The film stopped at this shot."));
         }
-        println!("{name} {:.2} s{}", turn.since.elapsed().as_secs_f64(), if ok { "" } else { "  FAILED, see its log" });
-        if !ok {
-            failed.push(name);
+        let failure_note = if exit_status.success() {
+            ""
+        } else {
+            "  FAILED, see its log"
+        };
+        println!(
+            "{shot_name} {:.2} s{failure_note}",
+            shot.started_at.elapsed().as_secs_f64()
+        );
+        if !exit_status.success() {
+            failed_shots.push(shot_name);
         }
     }
-    println!("film {:.2} s", start.elapsed().as_secs_f64());
-    if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(" "))) }
+    println!("film {:.2} s", started_at.elapsed().as_secs_f64());
+    if failed_shots.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("failed: {}", failed_shots.join(" ")))
+    }
+}
+
+fn read_options(arguments: &[String]) -> Result<FilmOptions<'_>, String> {
+    let separator_index = arguments.iter().position(|argument| argument == "--");
+    let (film_arguments, arguments_for_render) = arguments.split_at(separator_index.unwrap_or(arguments.len()));
+    let [out_flag, output_folder, film_options @ ..] = film_arguments else {
+        return Err(FILM_USAGE.into());
+    };
+    let (shots_at_once, scene_folders) = match film_options {
+        [flag, shots_text, scenes @ ..] if flag == "--at-once" => {
+            let shots = shots_text.parse::<usize>().ok().filter(|shots| *shots > 0);
+            (
+                shots.ok_or(format!("--at-once: '{shots_text}' is not a number from 1 on"))?,
+                scenes,
+            )
+        }
+        _ => (usual_shots_at_once(), film_options),
+    };
+    if out_flag != "--out" || scene_folders.is_empty() {
+        return Err(FILM_USAGE.into());
+    }
+    // the pictures go to OUT/NAME, NAME being the scene's folder: two of the same name would write over each other
+    let mut scene_names: HashSet<Option<&OsStr>> = HashSet::new();
+    if let Some(scene) = scene_folders
+        .iter()
+        .find(|&scene| !scene_names.insert(Path::new(scene).file_name()))
+    {
+        return Err(format!(
+            "film: two scene folders have the same name as {scene}: rename one, their pictures would go to the same \
+             place"
+        ));
+    }
+    let render_options = arguments_for_render.get(1..).unwrap_or(&[]);
+    if render_options.iter().any(|option| option == "--ahead") {
+        return Err("film: --ahead does not go with a film, nobody fetches its pictures".into());
+    }
+    Ok(FilmOptions {
+        output_folder: Path::new(output_folder),
+        shots_at_once,
+        scene_folders,
+        render_options,
+    })
+}
+
+/// Two where there is memory for them. Measured on a film at 2560x1440 with --tween 16: a shot takes up to 16 GB, two
+/// and the one being prepared up to 32 GB. So two only from 48 GB on; below that --at-once 2 may still do for smaller
+/// pictures or scenes.
+fn usual_shots_at_once() -> usize {
+    const ENOUGH_FOR_TWO: u64 = 48 << 30;
+    let sysctl_answer = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok());
+    let memory_byte_count = sysctl_answer
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if memory_byte_count >= ENOUGH_FOR_TWO { 2 } else { 1 }
+}
+
+/// A shot that gets ready, or waits for its turn.
+struct PreparedShot {
+    shot_name: String,
+    process: Child,
+}
+
+/// Starts a shot's process; it prepares itself and waits. Its output goes to OUT/SHOT.log.
+fn prepare_shot(scene_folder: &str, film_options: &FilmOptions) -> Result<PreparedShot, String> {
+    let shot_name = Path::new(scene_folder)
+        .file_name()
+        .ok_or(format!("{scene_folder}: not a scene's folder"))?
+        .to_string_lossy()
+        .into_owned();
+    let log_file = std::fs::File::create(film_options.output_folder.join(format!("{shot_name}.log")))
+        .map_err(|error| format!("{shot_name}.log: {error}"))?;
+    let log_for_errors = log_file.try_clone().map_err(|error| error.to_string())?;
+    let this_program = std::env::current_exe().map_err(|error| error.to_string())?;
+    let process = Command::new(this_program)
+        .args(["render", "--scene", scene_folder, "--hold", "--out"])
+        .arg(film_options.output_folder.join(&shot_name))
+        .args(film_options.render_options)
+        .stdin(Stdio::piped())
+        .stdout(log_file)
+        .stderr(log_for_errors)
+        .spawn()
+        .map_err(|error| format!("{scene_folder}: {error}"))?;
+    Ok(PreparedShot { shot_name, process })
+}
+
+struct RunningShot {
+    shot_name: String,
+    started_at: Instant,
+    /// stays open until the shot is done: when it closes, the shot stops (fetched_pictures.rs)
+    _input: ChildStdin,
+}
+
+fn start_shot(shot: PreparedShot, end_sender: mpsc::Sender<(String, std::io::Result<ExitStatus>)>) -> RunningShot {
+    let PreparedShot { shot_name, mut process } = shot;
+    let mut process_input = process.stdin.take().unwrap();
+    // (a process that has already failed takes no line: its exit code tells)
+    let _ = process_input.write_all(b"go\n");
+    let name_to_tell = shot_name.clone();
+    std::thread::spawn(move || end_sender.send((name_to_tell, process.wait())));
+    RunningShot {
+        shot_name,
+        started_at: Instant::now(),
+        _input: process_input,
+    }
 }

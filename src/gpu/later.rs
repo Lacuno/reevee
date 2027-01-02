@@ -1,107 +1,132 @@
-//! Pipelines that are compiled on other threads while the scene is loaded. `Later` is used like the finished pipeline: whoever needs it first waits until it is there.
-//! The time the main thread waited is counted for the summary line.
+//! Pipelines that are compiled on other threads while the scene is loaded: the first time a scene's shaders are
+//! compiled takes 9 to 12 s, and most kernels are needed only after the light of the base frame. `CompiledLater` is used like
+//! the finished pipeline: whoever needs it first waits until it is there. One that no thread has begun is compiled
+//! then.
 use super::*;
 
-/// A pipeline that is compiled beside the other work (the first time a scene's shaders are compiled takes 9-12 s; most kernels
-/// are needed only after the light of the key stage). Used like the pipeline itself: the first use waits until it is there. One
-/// that no thread has begun is compiled then (the kernels a normal run does not use).
-pub struct Later<T> {
-    pub(super) slot: Arc<Slot<T>>,
-    got: OnceCell<T>,
-    name: &'static str,
+/// What a run will need, so that it is begun at the start.
+#[derive(Clone, Copy, Default)]
+pub struct KernelNeeds {
+    pub uses_lean_way: bool,
+    /// every picture goes through `render`: the quick way's kernels are not begun. (Before this was known, such a shot
+    /// waited 6 s in its first picture, while kernels were made that nobody asked for)
+    pub shades_all_samples: bool,
+    /// --tween
+    pub makes_tween_frames: bool,
+    /// --exr
+    pub writes_linear_pictures: bool,
+    /// probably: the lamps' light is kept apart
+    pub lamps_have_own_buffers: bool,
 }
 
-pub(super) struct Slot<T> {
-    ready: Mutex<Option<Result<T, String>>>,
-    bell: Condvar,
-    begun: AtomicBool,
-    make: Box<dyn Fn() -> Result<T, String>>,
+pub struct CompiledLater<T> {
+    shared_result: Arc<SharedResult<T>>,
+    taken_result: OnceCell<T>,
+    kernel_name: &'static str,
 }
 
-// Metal's devices, libraries and pipelines may be used from any thread
-unsafe impl<T> Send for Slot<T> {}
-
-unsafe impl<T> Sync for Slot<T> {}
-
-pub(super) trait Job: Send + Sync {
-    fn go(&self);
-    /// until it is there: what went wrong, if anything
-    fn wait(&self) -> Option<String>;
+struct SharedResult<T> {
+    compile_result: Mutex<Option<Result<T, String>>>,
+    result_is_ready: Condvar,
+    is_compile_begun: AtomicBool,
+    compile_function: Box<dyn Fn() -> Result<T, String>>,
 }
 
-impl<T> Job for Slot<T> {
-    fn go(&self) {
-        if !self.begun.swap(true, SeqCst) {
-            let r = (self.make)();
-            *self.ready.lock().unwrap() = Some(r);
-            self.bell.notify_all();
+// SAFETY: Metal's devices, libraries and pipelines may be used from any thread
+unsafe impl<T> Send for SharedResult<T> {}
+unsafe impl<T> Sync for SharedResult<T> {}
+
+pub(super) trait CompileJob: Send + Sync {
+    /// Makes it, unless somebody has begun to.
+    fn compile_unless_begun(&self);
+    /// Waits until it is there. Out: what went wrong, if anything.
+    fn wait_for_compile_error(&self) -> Option<String>;
+}
+
+impl<T> SharedResult<T> {
+    fn wait_for_result(&self) -> std::sync::MutexGuard<'_, Option<Result<T, String>>> {
+        self.compile_unless_begun();
+        let result = self.compile_result.lock().unwrap();
+        self.result_is_ready
+            .wait_while(result, |result| result.is_none())
+            .unwrap()
+    }
+}
+
+impl<T> CompileJob for SharedResult<T> {
+    fn compile_unless_begun(&self) {
+        if !self.is_compile_begun.swap(true, SeqCst) {
+            let result = (self.compile_function)();
+            *self.compile_result.lock().unwrap() = Some(result);
+            self.result_is_ready.notify_all();
         }
     }
-    fn wait(&self) -> Option<String> {
-        self.go();
-        let mut r = self.ready.lock().unwrap();
-        while r.is_none() {
-            r = self.bell.wait(r).unwrap();
+
+    fn wait_for_compile_error(&self) -> Option<String> {
+        self.wait_for_result().as_ref().unwrap().as_ref().err().cloned()
+    }
+}
+
+static WAITED_MICROSECONDS: AtomicU64 = AtomicU64::new(0);
+
+/// How long the main thread has waited for shaders.
+pub fn total_compile_wait_ms() -> f64 {
+    WAITED_MICROSECONDS.load(SeqCst) as f64 / 1e3
+}
+
+impl<T: 'static> CompiledLater<T> {
+    pub(super) fn new(
+        kernel_name: &'static str,
+        compile: impl Fn() -> Result<T, String> + 'static,
+    ) -> CompiledLater<T> {
+        let shared_result = SharedResult {
+            compile_result: Mutex::new(None),
+            result_is_ready: Condvar::new(),
+            is_compile_begun: AtomicBool::new(false),
+            compile_function: Box::new(compile),
+        };
+        CompiledLater {
+            shared_result: Arc::new(shared_result),
+            taken_result: OnceCell::new(),
+            kernel_name,
         }
-        r.as_ref().unwrap().as_ref().err().cloned()
+    }
+
+    pub(super) fn compile_job(&self) -> Arc<dyn CompileJob> {
+        self.shared_result.clone()
     }
 }
 
-/// milliseconds the main thread waited for shaders
-static WAITED_US: AtomicU64 = AtomicU64::new(0);
-
-pub fn compile_wait_ms() -> f64 {
-    WAITED_US.load(SeqCst) as f64 / 1e3
-}
-
-impl<T: 'static> Later<T> {
-    pub(super) fn new(name: &'static str, make: impl Fn() -> Result<T, String> + 'static) -> Later<T> {
-        Later { slot: Arc::new(Slot { ready: Mutex::new(None), bell: Condvar::new(), begun: AtomicBool::new(false), make: Box::new(make) }), got: OnceCell::new(), name }
-    }
-}
-
-impl<T: Named> std::ops::Deref for Later<T> {
+impl<T: ReportsToProfiler> std::ops::Deref for CompiledLater<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.got.get_or_init(|| {
-            let t = std::time::Instant::now();
-            let r = crate::prof::aside("shader compile: waiting for a pipeline", || {
-                self.slot.go();
-                let mut g = self.slot.ready.lock().unwrap();
-                while g.is_none() {
-                    g = self.slot.bell.wait(g).unwrap();
-                }
-                g.take().unwrap()
+        self.taken_result.get_or_init(|| {
+            let started_at = std::time::Instant::now();
+            let result = crate::profiler::book_apart("shader compile: waiting for a pipeline", || {
+                self.shared_result.wait_for_result().take().unwrap()
             });
-            WAITED_US.fetch_add(t.elapsed().as_micros() as u64, SeqCst);
-            if t.elapsed().as_millis() > 50 {
-                eprintln!("shaders: waited {} ms for {}", t.elapsed().as_millis(), self.name);
+            let waited = started_at.elapsed();
+            WAITED_MICROSECONDS.fetch_add(waited.as_micros() as u64, SeqCst);
+            if waited.as_millis() > 50 {
+                eprintln!("shaders: waited {} ms for {}", waited.as_millis(), self.kernel_name);
             }
-            match r {
-                Ok(p) => {
-                    p.named(self.name);
-                    p
-                }
-                // (nothing has been rendered with it, and nothing can be)
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1)
-                }
-            }
+            // (nothing has been rendered with it, and nothing can be)
+            let pipeline = result.unwrap_or_else(|error| exit_with_error(&error));
+            pipeline.tell_kernel_name(self.kernel_name);
+            pipeline
         })
     }
 }
 
-pub trait Named {
-    fn named(&self, _: &'static str) {}
+pub trait ReportsToProfiler {
+    /// To the profiler.
+    fn tell_kernel_name(&self, _kernel_name: &'static str) {}
 }
 
-impl Named for Pso {
-    fn named(&self, n: &'static str) {
-        crate::prof::name(&*self.pso, n);
+impl ReportsToProfiler for Pipeline {
+    fn tell_kernel_name(&self, kernel_name: &'static str) {
+        crate::profiler::set_kernel_name(&self.metal_pipeline, kernel_name);
     }
 }
 
-pub type VisPso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
-
-impl Named for VisPso {}
+impl ReportsToProfiler for RasterPipeline {}

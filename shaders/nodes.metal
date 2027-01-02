@@ -1,402 +1,826 @@
-// Reevee's material nodes: pure functions, no bindings. src/graph.rs writes calls to them, one function per material shape.
-//
-// Clean-room (MIT): written from general knowledge of published algorithms and from measurements of Blender as a black box.
-// The source of every node is logged in docs/NODES.md. Never consult Blender's or Cycles' code here.
+// The material nodes: pure functions, no bindings. The names start with zn_ (Reevee node), so that they meet no others.
+// src/graph writes calls to them, one function per material shape. In the Math functions a, b, c are Blender's inputs
+// in their order.
+// Clean-room (MIT): written from general knowledge of published algorithms and from measurements of Blender as a black
+// box. The source of every node is logged in docs/NODES.md. Never consult Blender's or Cycles' code here.
 #include <metal_stdlib>
 using namespace metal;
 
-#ifndef ZN_MAX_ATTR
-#define ZN_MAX_ATTR 4 // graph.rs MAX_ATTR; the test tool sets 8
+#ifndef ZN_MAX_ATTRIBUTES
+#define ZN_MAX_ATTRIBUTES 4 // as MOST_ATTRIBUTES in src/graph.rs
 #endif
 
-#ifdef ZN_IMAGES // (graph.rs defines it for scenes whose graphs read pictures, or whose bumps read attributes; all others compile without this part)
-struct TexArg { texture2d<float> t; }; // the scene's pictures, by number
-#endif
-
-// The shading point, filled by the renderer .
-struct ZnCtx {
-  float3 P_obj;       // position in the object's space ("Object" coordinates)
-  float3 P;           // world position
-  float3 N, Ng;       // shading and geometric normal, world, unit, on the viewer's side
-  float3 I;           // unit vector from the point to the viewer (or back along the ray)
-  float view_dist;    // distance from the camera
-  float fp, fp_obj;   // width of the pixel's (or ray's) footprint on the surface in world and object units; 0 = no filtering
-  float back;         // 1 on the back of the face
-  bool bump;          // false: leave the bumps out (light that arrives over an area, the light cache)
-  float3x3 to_obj;    // world to object, the linear part (bump: moves P_obj along with P)
-  float4 attr[ZN_MAX_ATTR]; // Material::attributes, in order; a scalar x as (x, x, x, 1), a UV as (u, v, 0, 1)
+// (src/graph defines it for scenes whose graphs read pictures, or whose bumps read attributes; all others compile
+// without this part)
 #ifdef ZN_IMAGES
-  device const TexArg* tex;
-  float3x3 to_world;  // object to world, the linear part
-  float3 g1, g2;      // how the triangle's barycentric coordinates 1 and 2 change with the world position (their gradients)
-  float4 d1[ZN_MAX_ATTR], d2[ZN_MAX_ATTR]; // attr's change along them: corner 1 - corner 0, corner 2 - corner 0
-  float3 w1, w2;      // the two axes of the pixel's footprint on the surface, full width, world; w1 is the long one
+// the scene's pictures, by number
+struct TexArg {
+    texture2d<float> t;
+};
+#endif
+
+// The shading point, filled by the renderer (`graph_point` in 12_surface_inputs).
+struct ZnPoint {
+    float3 place_in_object;     // position in the object's space ("Object" coordinates)
+    float3 place;               // world position
+    float3 normal, face_normal; // shading and geometric normal, world, unit, on the viewer's side
+    float3 to_viewer;           // unit vector from the point to the viewer (or back along the ray)
+    float view_distance;        // distance from the camera
+    // width of the pixel's (or ray's) footprint on the surface in world and object units; 0 = no filtering
+    float footprint, footprint_in_object;
+    float is_back;      // 1 on the back of the face
+    bool uses_bumps;    // false: leave the bumps out (light that arrives over an area, the stored light)
+    float3x3 to_object; // world to object, the linear part (bump: moves place_in_object along with place)
+    // the material's attributes, in order; a scalar x as (x, x, x, 1), a UV as (u, v, 0, 1)
+    float4 attributes[ZN_MAX_ATTRIBUTES];
+#ifdef ZN_IMAGES
+    device const TexArg* pictures;
+    float3x3 to_world; // object to world, the linear part
+    // how the triangle's barycentric coordinates 1 and 2 change with the world position
+    float3 bary_1_gradient, bary_2_gradient;
+    float4 attribute_slopes_1[ZN_MAX_ATTRIBUTES],
+        // the attributes' change along them: corner 1 - corner 0, corner 2 - corner 0
+        attribute_slopes_2[ZN_MAX_ATTRIBUTES];
+    // the two axes of the pixel's footprint on the surface, full width, world
+    float3 footprint_long, footprint_short;
 #endif
 };
 
-// What a material is at the point. Outgoing light = bsdf * Principled(base, ...) + Lambert(diffuse) + GGX(glossy, glossy_rough)
-// + emission + behind * (what lies behind). The weights are already in diffuse, glossy, emission and behind.
+// What a material is at the point. Outgoing light = principled_weight * Principled(base_color, ...) + Lambert(diffuse)
+// + GGX(glossy, glossy_roughness) + emission + behind * (what lies behind). The weights are already in diffuse, glossy,
+// emission and behind.
 struct ZnSurface {
-  float3 base;
-  float bsdf, metallic, rough, ior, spec, transmission;
-  float3 N;           // the Principled's normal, bumped
-  float3 diffuse, glossy;
-  float glossy_rough;
-  float3 emission, behind;
-  float3 Nd;          // the normal of diffuse and glossy: never bumped
+    float3 base_color;
+    float principled_weight, metallic, roughness, ior, specular, transmission;
+    float3 normal; // the Principled's normal, bumped
+    float3 diffuse, glossy;
+    float glossy_roughness;
+    float3 emission, behind;
+    float3 plain_normal; // the normal of diffuse and glossy: never bumped
 };
 
-static ZnSurface zn_unset() {
-  ZnSurface s;
-  s.base = float3(1, 0, 1); s.bsdf = 0; s.metallic = 0; s.rough = 1; s.ior = 1.5; s.spec = 0; s.transmission = 0;
-  s.N = s.Nd = float3(0, 0, 1); s.diffuse = 0; s.glossy = 0; s.glossy_rough = 1; s.emission = float3(1, 0, 1); s.behind = 0;
-  return s;
+static ZnSurface zn_unset_surface() {
+    ZnSurface surface;
+    surface.base_color = float3(1, 0, 1);
+    surface.principled_weight = 0;
+    surface.metallic = 0;
+    surface.roughness = 1;
+    surface.ior = 1.5;
+    surface.specular = 0;
+    surface.transmission = 0;
+    surface.normal = surface.plain_normal = float3(0, 0, 1);
+    surface.diffuse = 0;
+    surface.glossy = 0;
+    surface.glossy_roughness = 1;
+    surface.emission = float3(1, 0, 1);
+    surface.behind = 0;
+    return surface;
 }
 
-// ---- conversions between socket types
-static float3 zn_f2v(float x) { return float3(x); }
-static float4 zn_f2c(float x) { return float4(x, x, x, 1); }
-static float zn_v2f(float3 v) { return (v.x + v.y + v.z) / 3.0f; }
-static float4 zn_v2c(float3 v) { return float4(v, 1); }
-static float zn_c2f(float4 c) { return (c.r + c.g + c.b) / 3.0f; } // EEVEE: the mean (Cycles: the luminance)
-static float3 zn_c2v(float4 c) { return c.rgb; }
+// Conversions between socket types
+static float3 zn_number_to_vector(float number) {
+    return float3(number);
+}
 
-// ---- the shading point
-static float3 zn_object(thread const ZnCtx& c) { return c.P_obj; }
-static float3 zn_position(thread const ZnCtx& c) { return c.P; }
-static float3 zn_normal(thread const ZnCtx& c) { return c.N; }
-static float3 zn_true_normal(thread const ZnCtx& c) { return c.Ng; }
-static float3 zn_incoming(thread const ZnCtx& c) { return c.I; }
-static float zn_backfacing(thread const ZnCtx& c) { return c.back; }
-static float zn_view_distance(thread const ZnCtx& c) { return c.view_dist; }
-static float zn_footprint_object(thread const ZnCtx& c) { return c.fp_obj; }
-static float zn_footprint_world(thread const ZnCtx& c) { return c.fp; }
-static float4 zn_attr0(thread const ZnCtx& c) { return c.attr[0]; }
-static float4 zn_attr1(thread const ZnCtx& c) { return c.attr[1]; }
-static float4 zn_attr2(thread const ZnCtx& c) { return c.attr[2]; }
-static float4 zn_attr3(thread const ZnCtx& c) { return c.attr[3]; }
-#if ZN_MAX_ATTR > 4
-static float4 zn_attr4(thread const ZnCtx& c) { return c.attr[4]; }
-static float4 zn_attr5(thread const ZnCtx& c) { return c.attr[5]; }
-static float4 zn_attr6(thread const ZnCtx& c) { return c.attr[6]; }
-static float4 zn_attr7(thread const ZnCtx& c) { return c.attr[7]; }
+static float4 zn_number_to_color(float number) {
+    return float4(number, number, number, 1);
+}
+
+static float zn_vector_to_number(float3 vector) {
+    return (vector.x + vector.y + vector.z) / 3.0f;
+}
+
+static float4 zn_vector_to_color(float3 vector) {
+    return float4(vector, 1);
+}
+
+static float zn_color_to_number(float4 color) {
+    return (color.r + color.g + color.b) / 3.0f;
+} // EEVEE: the mean (Cycles: the luminance)
+
+static float3 zn_color_to_vector(float4 color) {
+    return color.rgb;
+}
+
+// The shading point
+static float3 zn_object(thread const ZnPoint& point) {
+    return point.place_in_object;
+}
+
+static float3 zn_position(thread const ZnPoint& point) {
+    return point.place;
+}
+
+static float3 zn_normal(thread const ZnPoint& point) {
+    return point.normal;
+}
+
+static float3 zn_true_normal(thread const ZnPoint& point) {
+    return point.face_normal;
+}
+
+static float3 zn_incoming(thread const ZnPoint& point) {
+    return point.to_viewer;
+}
+
+static float zn_backfacing(thread const ZnPoint& point) {
+    return point.is_back;
+}
+
+static float zn_view_distance(thread const ZnPoint& point) {
+    return point.view_distance;
+}
+
+static float zn_footprint_object(thread const ZnPoint& point) {
+    return point.footprint_in_object;
+}
+
+static float zn_footprint_world(thread const ZnPoint& point) {
+    return point.footprint;
+}
+
+static float4 zn_attribute0(thread const ZnPoint& point) {
+    return point.attributes[0];
+}
+
+static float4 zn_attribute1(thread const ZnPoint& point) {
+    return point.attributes[1];
+}
+
+static float4 zn_attribute2(thread const ZnPoint& point) {
+    return point.attributes[2];
+}
+
+static float4 zn_attribute3(thread const ZnPoint& point) {
+    return point.attributes[3];
+}
+#if ZN_MAX_ATTRIBUTES > 4
+static float4 zn_attribute4(thread const ZnPoint& point) {
+    return point.attributes[4];
+}
+
+static float4 zn_attribute5(thread const ZnPoint& point) {
+    return point.attributes[5];
+}
+
+static float4 zn_attribute6(thread const ZnPoint& point) {
+    return point.attributes[6];
+}
+
+static float4 zn_attribute7(thread const ZnPoint& point) {
+    return point.attributes[7];
+}
 #endif
-static float zn_attr_fac(float4 a) { return (a.x + a.y + a.z) / 3.0f; }
+static float zn_mean_of_attribute(float4 attribute) {
+    return (attribute.x + attribute.y + attribute.z) / 3.0f;
+}
 
-// ---- Math
-static float zn_add(float a, float b) { return a + b; }
-static float zn_sub(float a, float b) { return a - b; }
-static float zn_mul(float a, float b) { return a * b; }
-static float zn_div(float a, float b) { return b == 0.0f ? 0.0f : a / b; }
-static float zn_muladd(float a, float b, float c) { return a * b + c; }
+// Math
+static float zn_add(float a, float b) {
+    return a + b;
+}
+
+static float zn_sub(float a, float b) {
+    return a - b;
+}
+
+static float zn_mul(float a, float b) {
+    return a * b;
+}
+
+static float zn_div(float a, float b) {
+    return b == 0.0f ? 0.0f : a / b;
+}
+
+static float zn_multiply_add(float a, float b, float c) {
+    return a * b + c;
+}
+
 static float zn_pow(float a, float b) {
-  if (b == 0.0f) return 1.0f;
-  if (a == 0.0f) return 0.0f;
-  if (a > 0.0f) return pow(a, b);
-  if (abs(b - rint(b)) > 1e-3f) return 0.0f; // no real result (EEVEE takes an exponent this close to a whole one as whole)
-  float r = pow(-a, b);
-  return (int(rint(b)) & 1) ? -r : r;
-}
-static float zn_log(float a, float b) { return a > 0.0f && b > 0.0f && b != 1.0f ? log(a) / log(b) : 0.0f; }
-static float zn_sqrt(float a) { return a > 0.0f ? sqrt(a) : 0.0f; }
-static float zn_invsqrt(float a) { return a > 0.0f ? rsqrt(a) : 0.0f; }
-static float zn_abs(float a) { return abs(a); }
-static float zn_exp(float a) { return exp(a); }
-static float zn_min(float a, float b) { return min(a, b); }
-static float zn_max(float a, float b) { return max(a, b); }
-static float zn_less(float a, float b) { return a < b ? 1.0f : 0.0f; }
-static float zn_greater(float a, float b) { return a > b ? 1.0f : 0.0f; }
-static float zn_sign(float a) { return sign(a); }
-static float zn_compare(float a, float b, float eps) { return abs(a - b) <= max(eps, 1e-5f) ? 1.0f : 0.0f; }
-static float zn_round(float a) { float f = floor(a); return a - f >= 0.5f ? f + 1.0f : f; } // -0.5 gives 0
-static float zn_floor(float a) { return floor(a); }
-static float zn_ceil(float a) { return ceil(a); }
-static float zn_trunc(float a) { return trunc(a); }
-static float zn_fract(float a) { return a - floor(a); }
-static float zn_modulo(float a, float b) { return b == 0.0f ? 0.0f : a - b * trunc(a / b); }
-static float zn_floormod(float a, float b) { return b == 0.0f ? 0.0f : a - b * floor(a / b); }
-static float zn_wrap(float a, float hi, float lo) { float r = hi - lo; return r == 0.0f ? lo : a - r * floor((a - lo) / r); }
-static float zn_snap(float a, float b) { return b == 0.0f ? 0.0f : floor(a / b) * b; }
-static float zn_pingpong(float a, float b) { return b == 0.0f ? 0.0f : abs(zn_fract((a - b) / (b * 2.0f)) * b * 2.0f - b); }
-static float zn_sin(float a) { return sin(a); }
-static float zn_cos(float a) { return cos(a); }
-static float zn_tan(float a) { return tan(a); }
-static float zn_asin(float a) { return abs(a) <= 1.0f ? asin(a) : 0.0f; } // EEVEE: 0 outside (Cycles: clamped)
-static float zn_acos(float a) { return abs(a) <= 1.0f ? acos(a) : 0.0f; }
-static float zn_atan(float a) { return atan(a); }
-static float zn_atan2(float a, float b) { return a == 0.0f && b == 0.0f ? 0.0f : atan2(a, b); }
-static float zn_radians(float a) { return a * (M_PI_F / 180.0f); }
-static float zn_degrees(float a) { return a * (180.0f / M_PI_F); }
-static float zn_clamp01(float a) { return clamp(a, 0.0f, 1.0f); }
-static float4 zn_clamp01c(float4 a) { return clamp(a, 0.0f, 1.0f); }
-
-// ---- Vector Math, Separate and Combine XYZ
-static float3 zn_vmul(float3 a, float3 b) { return a * b; }
-static float3 zn_vadd(float3 a, float3 b) { return a + b; }
-static float3 zn_vsub(float3 a, float3 b) { return a - b; }
-static float3 zn_vdiv(float3 a, float3 b) { return float3(zn_div(a.x, b.x), zn_div(a.y, b.y), zn_div(a.z, b.z)); }
-static float3 zn_vcross(float3 a, float3 b) { return cross(a, b); }
-static float zn_vdot(float3 a, float3 b) { return dot(a, b); }
-static float zn_vdistance(float3 a, float3 b) { return length(a - b); }
-static float zn_vlength(float3 a) { return length(a); }
-static float3 zn_vnormalize(float3 a) { float l = length(a); return l > 0.0f ? a / l : float3(0.0f); }
-static float3 zn_vscale(float3 a, float s) { return a * s; }
-static float zn_x(float3 a) { return a.x; }
-static float zn_y(float3 a) { return a.y; }
-static float zn_z(float3 a) { return a.z; }
-static float3 zn_xyz(float x, float y, float z) { return float3(x, y, z); }
-
-// ---- Mix. t is clamped by the caller where the node says so; the alpha follows the factor in MIX and stays A's otherwise
-static float zn_mix_float(float t, float a, float b) { return a * (1.0f - t) + b * t; }
-static float3 zn_mix_vector(float t, float3 a, float3 b) { return a * (1.0f - t) + b * t; }
-static float4 zn_mix(float t, float4 a, float4 b) { return a * (1.0f - t) + b * t; }
-static float4 zn_blend(float t, float4 a, float3 r) { return float4(a.rgb * (1.0f - t) + r * t, a.a); }
-static float4 zn_mix_multiply(float t, float4 a, float4 b) { return zn_blend(t, a, a.rgb * b.rgb); }
-static float4 zn_mix_add(float t, float4 a, float4 b) { return zn_blend(t, a, a.rgb + b.rgb); }
-static float4 zn_mix_subtract(float t, float4 a, float4 b) { return zn_blend(t, a, a.rgb - b.rgb); }
-static float4 zn_mix_screen(float t, float4 a, float4 b) { return zn_blend(t, a, 1.0f - (1.0f - a.rgb) * (1.0f - b.rgb)); }
-static float4 zn_mix_darken(float t, float4 a, float4 b) { return zn_blend(t, a, min(a.rgb, b.rgb)); }
-static float4 zn_mix_lighten(float t, float4 a, float4 b) { return zn_blend(t, a, max(a.rgb, b.rgb)); }
-static float4 zn_mix_difference(float t, float4 a, float4 b) { return zn_blend(t, a, abs(a.rgb - b.rgb)); }
-static float4 zn_mix_overlay(float t, float4 a, float4 b) {
-  return zn_blend(t, a, select(1.0f - 2.0f * (1.0f - a.rgb) * (1.0f - b.rgb), 2.0f * a.rgb * b.rgb, a.rgb < 0.5f));
-}
-static float4 zn_mix_divide(float t, float4 a, float4 b) { return zn_blend(t, a, select(a.rgb / b.rgb, a.rgb, b.rgb == 0.0f)); }
-
-// ---- Map Range, Clamp
-static float zn_maprange(float x, float a0, float a1, float b0, float b1) { return a1 == a0 ? 0.0f : b0 + (x - a0) / (a1 - a0) * (b1 - b0); }
-static float zn_maprange_clamp(float x, float a0, float a1, float b0, float b1) {
-  return clamp(zn_maprange(x, a0, a1, b0, b1), min(b0, b1), max(b0, b1));
-}
-static float zn_clamp(float x, float lo, float hi) { return min(max(x, lo), hi); }
-static float zn_clamp_range(float x, float a, float b) { return clamp(x, min(a, b), max(a, b)); }
-
-// ---- Hue Saturation Value: the hexcone model (Smith 1978, general knowledge)
-static float4 zn_hsv(float hue, float sat, float val, float fac, float4 c) {
-  float hi = max3(c.r, c.g, c.b), lo = min3(c.r, c.g, c.b), d = hi - lo;
-  float s = hi != 0.0f ? d / hi : 0.0f, h = 0.0f;
-  if (s != 0.0f) {
-    if (hi == c.r) h = (c.g - c.b) / d;
-    else if (hi == c.g) h = 2.0f + (c.b - c.r) / d;
-    else h = 4.0f + (c.r - c.g) / d;
-    h /= 6.0f;
-  }
-  h = zn_fract(h + hue + 0.5f); // 0.5 leaves the hue
-  s = clamp(s * sat, 0.0f, 1.0f);
-  float v = hi * val;
-  float3 k = saturate(abs(fract(h + float3(0.0f, 2.0f, 1.0f) / 3.0f) * 6.0f - 3.0f) - 1.0f);
-  float3 r = v * (1.0f - s + s * k);
-  return float4(max(c.rgb * (1.0f - fac) + r * fac, 0.0f), c.a);
+    if (b == 0.0f) return 1.0f;
+    if (a == 0.0f) return 0.0f;
+    if (a > 0.0f) return pow(a, b);
+    // no real result (EEVEE takes an exponent this close to a whole one as whole)
+    if (abs(b - rint(b)) > 1e-3f) return 0.0f;
+    float result = pow(-a, b);
+    return (int(rint(b)) & 1) ? -result : result;
 }
 
-// ---- Mapping, Point: scale, then rotate about X, Y, Z, then move
-static float3 zn_mapping_point(float3 v, float3 loc, float3 rot, float3 scale) {
-  v *= scale;
-  float3 s = sin(rot), c = cos(rot);
-  v = float3(v.x, c.x * v.y - s.x * v.z, s.x * v.y + c.x * v.z);
-  v = float3(c.y * v.x + s.y * v.z, v.y, -s.y * v.x + c.y * v.z);
-  v = float3(c.z * v.x - s.z * v.y, s.z * v.x + c.z * v.y, v.z);
-  return v + loc;
+static float zn_log(float a, float b) {
+    return a > 0.0f && b > 0.0f && b != 1.0f ? log(a) / log(b) : 0.0f;
 }
 
-// ---- hashes: pcg and pcg3d (Jarzynski and Olano, JCGT 2020), written from memory, the paper not opened
-static uint zn_pcg(uint v) {
-  uint s = v * 747796405u + 2891336453u;
-  uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-  return (w >> 22u) ^ w;
-}
-static uint3 zn_pcg3d(uint3 v) {
-  v = v * 1664525u + 1013904223u;
-  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-  v ^= v >> 16u;
-  v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-  return v;
+static float zn_sqrt(float a) {
+    return a > 0.0f ? sqrt(a) : 0.0f;
 }
 
-// ---- White Noise: one random value per input. Our own hash: the statistics are Blender's, the single values are not.
-static float zn_white_value(float3 v) { return float(zn_pcg3d(as_type<uint3>(v + 0.0f)).x) * 2.3283064365386963e-10f; }
-static float3 zn_white_color(float3 v) { return float3(zn_pcg3d(as_type<uint3>(v + 0.0f))) * 2.3283064365386963e-10f; }
+static float zn_inverse_sqrt(float a) {
+    return a > 0.0f ? rsqrt(a) : 0.0f;
+}
 
-// ---- Noise: gradient noise (Perlin 2002, general knowledge: twelve edge gradients, the quintic fade) with a nested lattice
+static float zn_abs(float a) {
+    return abs(a);
+}
+
+static float zn_exp(float a) {
+    return exp(a);
+}
+
+static float zn_min(float a, float b) {
+    return min(a, b);
+}
+
+static float zn_max(float a, float b) {
+    return max(a, b);
+}
+
+static float zn_less(float a, float b) {
+    return a < b ? 1.0f : 0.0f;
+}
+
+static float zn_greater(float a, float b) {
+    return a > b ? 1.0f : 0.0f;
+}
+
+static float zn_sign(float a) {
+    return sign(a);
+}
+
+static float zn_compare(float a, float b, float tolerance) {
+    return abs(a - b) <= max(tolerance, 1e-5f) ? 1.0f : 0.0f;
+}
+
+// -0.5 gives 0
+static float zn_round(float a) {
+    float whole = floor(a);
+    return a - whole >= 0.5f ? whole + 1.0f : whole;
+}
+
+static float zn_floor(float a) {
+    return floor(a);
+}
+
+static float zn_ceil(float a) {
+    return ceil(a);
+}
+
+static float zn_trunc(float a) {
+    return trunc(a);
+}
+
+static float zn_fract(float a) {
+    return a - floor(a);
+}
+
+static float zn_modulo(float a, float b) {
+    return b == 0.0f ? 0.0f : a - b * trunc(a / b);
+}
+
+static float zn_floored_modulo(float a, float b) {
+    return b == 0.0f ? 0.0f : a - b * floor(a / b);
+}
+
+static float zn_wrap(float a, float highest_value, float lowest_value) {
+    float range = highest_value - lowest_value;
+    return range == 0.0f ? lowest_value : a - range * floor((a - lowest_value) / range);
+}
+
+static float zn_snap(float a, float b) {
+    return b == 0.0f ? 0.0f : floor(a / b) * b;
+}
+
+static float zn_pingpong(float a, float b) {
+    return b == 0.0f ? 0.0f : abs(zn_fract((a - b) / (b * 2.0f)) * b * 2.0f - b);
+}
+
+static float zn_sin(float a) {
+    return sin(a);
+}
+
+static float zn_cos(float a) {
+    return cos(a);
+}
+
+static float zn_tan(float a) {
+    return tan(a);
+}
+
+static float zn_asin(float a) {
+    return abs(a) <= 1.0f ? asin(a) : 0.0f;
+} // EEVEE: 0 outside (Cycles: clamped)
+
+static float zn_acos(float a) {
+    return abs(a) <= 1.0f ? acos(a) : 0.0f;
+}
+
+static float zn_atan(float a) {
+    return atan(a);
+}
+
+static float zn_atan2(float a, float b) {
+    return a == 0.0f && b == 0.0f ? 0.0f : atan2(a, b);
+}
+
+static float zn_radians(float a) {
+    return a * (M_PI_F / 180.0f);
+}
+
+static float zn_degrees(float a) {
+    return a * (180.0f / M_PI_F);
+}
+
+static float zn_clamp01(float a) {
+    return clamp(a, 0.0f, 1.0f);
+}
+
+static float4 zn_clamp01_color(float4 a) {
+    return clamp(a, 0.0f, 1.0f);
+}
+
+// Vector Math, Separate and Combine XYZ
+static float3 zn_vector_mul(float3 a, float3 b) {
+    return a * b;
+}
+
+static float3 zn_vector_add(float3 a, float3 b) {
+    return a + b;
+}
+
+static float3 zn_vector_sub(float3 a, float3 b) {
+    return a - b;
+}
+
+static float3 zn_vector_div(float3 a, float3 b) {
+    return float3(zn_div(a.x, b.x), zn_div(a.y, b.y), zn_div(a.z, b.z));
+}
+
+static float3 zn_vector_cross(float3 a, float3 b) {
+    return cross(a, b);
+}
+
+static float zn_vector_dot(float3 a, float3 b) {
+    return dot(a, b);
+}
+
+static float zn_vector_distance(float3 a, float3 b) {
+    return length(a - b);
+}
+
+static float zn_vector_length(float3 a) {
+    return length(a);
+}
+
+static float3 zn_vector_normalize(float3 a) {
+    float size = length(a);
+    return size > 0.0f ? a / size : float3(0.0f);
+}
+
+static float3 zn_vector_scale(float3 a, float factor) {
+    return a * factor;
+}
+
+static float zn_x(float3 a) {
+    return a.x;
+}
+
+static float zn_y(float3 a) {
+    return a.y;
+}
+
+static float zn_z(float3 a) {
+    return a.z;
+}
+
+static float3 zn_xyz(float x, float y, float z) {
+    return float3(x, y, z);
+}
+
+// Mix. The factor is clamped by the caller where the node says so; the alpha follows the factor in MIX and stays the
+// first colour's otherwise.
+static float zn_mix_float(float factor, float first, float second) {
+    return first * (1.0f - factor) + second * factor;
+}
+
+static float3 zn_mix_vector(float factor, float3 first, float3 second) {
+    return first * (1.0f - factor) + second * factor;
+}
+
+static float4 zn_mix(float factor, float4 first, float4 second) {
+    return first * (1.0f - factor) + second * factor;
+}
+
+static float4 zn_blend(float factor, float4 first, float3 blended) {
+    return float4(first.rgb * (1.0f - factor) + blended * factor, first.a);
+}
+
+static float4 zn_mix_multiply(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, first.rgb * second.rgb);
+}
+
+static float4 zn_mix_add(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, first.rgb + second.rgb);
+}
+
+static float4 zn_mix_subtract(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, first.rgb - second.rgb);
+}
+
+static float4 zn_mix_screen(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, 1.0f - (1.0f - first.rgb) * (1.0f - second.rgb));
+}
+
+static float4 zn_mix_darken(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, min(first.rgb, second.rgb));
+}
+
+static float4 zn_mix_lighten(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, max(first.rgb, second.rgb));
+}
+
+static float4 zn_mix_difference(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, abs(first.rgb - second.rgb));
+}
+
+static float4 zn_mix_overlay(float factor, float4 first, float4 second) {
+    return zn_blend(
+        factor, first,
+        select(1.0f - 2.0f * (1.0f - first.rgb) * (1.0f - second.rgb), 2.0f * first.rgb * second.rgb, first.rgb < 0.5f)
+    );
+}
+
+static float4 zn_mix_divide(float factor, float4 first, float4 second) {
+    return zn_blend(factor, first, select(first.rgb / second.rgb, first.rgb, second.rgb == 0.0f));
+}
+
+// Map Range, Clamp
+static float zn_map_range(float number, float from_low, float from_high, float to_low, float to_high) {
+    return from_high == from_low ? 0.0f : to_low + (number - from_low) / (from_high - from_low) * (to_high - to_low);
+}
+
+static float zn_map_range_clamp(float number, float from_low, float from_high, float to_low, float to_high) {
+    return clamp(
+        zn_map_range(number, from_low, from_high, to_low, to_high), min(to_low, to_high), max(to_low, to_high)
+    );
+}
+
+static float zn_clamp(float number, float lowest_value, float highest_value) {
+    return min(max(number, lowest_value), highest_value);
+}
+
+static float zn_clamp_range(float number, float one_end, float other_end) {
+    return clamp(number, min(one_end, other_end), max(one_end, other_end));
+}
+
+// Hue Saturation Value: the hexcone model (Smith 1978, general knowledge)
+static float4
+zn_hue_saturation_value(float hue_shift, float saturation_factor, float brightness_factor, float factor, float4 color) {
+    float highest_channel = max3(color.r, color.g, color.b), lowest_channel = min3(color.r, color.g, color.b),
+        range = highest_channel - lowest_channel;
+    float saturation = highest_channel != 0.0f ? range / highest_channel : 0.0f, hue = 0.0f;
+    if (saturation != 0.0f) {
+        if (highest_channel == color.r)
+            hue = (color.g - color.b) / range;
+        else if (highest_channel == color.g)
+            hue = 2.0f + (color.b - color.r) / range;
+        else
+            hue = 4.0f + (color.r - color.g) / range;
+        hue /= 6.0f;
+    }
+    hue = zn_fract(hue + hue_shift + 0.5f); // 0.5 leaves the hue
+    saturation = clamp(saturation * saturation_factor, 0.0f, 1.0f);
+    float brightness = highest_channel * brightness_factor;
+    float3 pure_hue = saturate(abs(fract(hue + float3(0.0f, 2.0f, 1.0f) / 3.0f) * 6.0f - 3.0f) - 1.0f);
+    float3 changed_color = brightness * (1.0f - saturation + saturation * pure_hue);
+    return float4(max(color.rgb * (1.0f - factor) + changed_color * factor, 0.0f), color.a);
+}
+
+// Mapping, Point: scale, then rotate about X, Y, Z, then move
+static float3 zn_mapping_point(float3 place, float3 shift, float3 angles, float3 scale) {
+    place *= scale;
+    float3 sines = sin(angles), cosines = cos(angles);
+    place = float3(place.x, cosines.x * place.y - sines.x * place.z, sines.x * place.y + cosines.x * place.z);
+    place = float3(cosines.y * place.x + sines.y * place.z, place.y, -sines.y * place.x + cosines.y * place.z);
+    place = float3(cosines.z * place.x - sines.z * place.y, sines.z * place.x + cosines.z * place.y, place.z);
+    return place + shift;
+}
+
+// Hashes: pcg and pcg3d (Jarzynski and Olano, JCGT 2020), written from memory, the paper not opened
+static uint zn_pcg(uint number) {
+    uint state = number * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+static uint3 zn_pcg3d(uint3 mixed) {
+    mixed = mixed * 1664525u + 1013904223u;
+    mixed.x += mixed.y * mixed.z;
+    mixed.y += mixed.z * mixed.x;
+    mixed.z += mixed.x * mixed.y;
+    mixed ^= mixed >> 16u;
+    mixed.x += mixed.y * mixed.z;
+    mixed.y += mixed.z * mixed.x;
+    mixed.z += mixed.x * mixed.y;
+    return mixed;
+}
+
+// White Noise: one random value per input. Our own hash: the statistics are Blender's, the single values are not.
+static float zn_white_noise_value(float3 place) {
+    return float(zn_pcg3d(as_type<uint3>(place + 0.0f)).x) * 2.3283064365386963e-10f;
+}
+
+static float3 zn_white_noise_color(float3 place) {
+    return float3(zn_pcg3d(as_type<uint3>(place + 0.0f))) * 2.3283064365386963e-10f;
+}
+
+// Noise: gradient noise (Perlin 2002, general knowledge: twelve edge gradients, the quintic fade) with a nested lattice
 // hash of pcg; octaves summed as fractal Brownian motion, all on one lattice (measured: docs/NODES.md).
-static float zn_grad(uint h, float3 p) {
-  uint e = uint((ulong(h) * 12u) >> 32u); // the edge: which axis it leaves out (3) times the signs of the other two (4)
-  float2 q = e < 4u ? p.xy : (e < 8u ? p.yz : p.zx);
-  return ((e & 1u) ? -q.x : q.x) + ((e & 2u) ? -q.y : q.y);
-}
-static float zn_perlin(float3 p) {
-  float3 i = floor(p), f = p - i;
-  uint3 a = uint3(int3(i));
-  float3 w = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
-  uint z0 = zn_pcg(a.z), z1 = zn_pcg(a.z + 1u);
-  uint4 y = uint4(zn_pcg(a.y + z0), zn_pcg(a.y + 1u + z0), zn_pcg(a.y + z1), zn_pcg(a.y + 1u + z1));
-  float4 lo, hi;
-  for (uint k = 0; k < 4; k++) {
-    float3 q = f - float3(0.0f, float(k & 1u), float(k >> 1u));
-    lo[k] = zn_grad(zn_pcg(a.x + y[k]), q);
-    hi[k] = zn_grad(zn_pcg(a.x + 1u + y[k]), q - float3(1, 0, 0));
-  }
-  float4 x = mix(lo, hi, w.x);
-  float2 r = mix(x.xz, x.yw, w.y);
-  return mix(r.x, r.y, w.z);
-}
-constant float ZN_NOISE_GAIN = 0.98f; // the measured spread of Blender's output over this noise's own (0.1324 / 0.1352; docs/NODES.md)
-
-// How much of an octave is left after averaging over a square of w cells: fitted to this noise (within 0.011 up to 4
-// cells, and Blender's own falls the same way; docs/NODES.md), then led to 0 at 8 cells so that far octaves cost nothing.
-static float zn_octave_left(float w) {
-  if (w <= 0.0f) return 1.0f;
-  return pow(1.0f + pow(w * 1.399f, 2.65f), -0.3774f) * (1.0f - smoothstep(4.0f, 8.0f, w));
+static float zn_gradient_along(uint hash, float3 from_corner) {
+    // the edge: which axis it leaves out (3) times the signs of the other two (4)
+    uint edge = uint((ulong(hash) * 12u) >> 32u);
+    float2 two_axes = edge < 4u ? from_corner.xy : (edge < 8u ? from_corner.yz : from_corner.zx);
+    return ((edge & 1u) ? -two_axes.x : two_axes.x) + ((edge & 2u) ? -two_axes.y : two_axes.y);
 }
 
-// fp: the pixel's width in the units of p before scaling. Octaves finer than the pixel fade to their mean instead of
-// sparkling, as averaging many samples in the pixel would do; a faded octave costs nothing.
-static float zn_noise(float3 p, float scale, float detail, float rough, float lacunarity, float fp) {
-  p *= scale;
-  fp *= abs(scale);
-  detail = clamp(detail, 0.0f, 15.0f);
-  int whole = int(detail);
-  float part = detail - float(whole), amp = 1.0f, total = 0.0f, sum = 0.0f;
-  for (int o = 0; o <= whole + 1; o++) {
-    float a = o <= whole ? amp : amp * part;
-    if (a <= 0.0f) break;
-    float left = zn_octave_left(fp);
-    if (left > 0.0f) sum += a * left * zn_perlin(p);
-    total += a;
-    amp *= rough; p *= lacunarity; fp *= lacunarity;
-  }
-  return clamp(0.5f + 0.5f * ZN_NOISE_GAIN * sum / total, 0.0f, 1.0f);
+static float zn_perlin(float3 place) {
+    float3 corner = floor(place), place_in_cell = place - corner;
+    uint3 lattice = uint3(int3(corner));
+    float3 fade_weights =
+        place_in_cell * place_in_cell * place_in_cell * (place_in_cell * (place_in_cell * 6.0f - 15.0f) + 10.0f);
+    uint hash_low = zn_pcg(lattice.z), hash_high = zn_pcg(lattice.z + 1u);
+    uint4 row_hashes = uint4(
+        zn_pcg(lattice.y + hash_low), zn_pcg(lattice.y + 1u + hash_low), zn_pcg(lattice.y + hash_high),
+        zn_pcg(lattice.y + 1u + hash_high)
+    );
+    float4 at_low_x, at_high_x;
+    for (uint row = 0; row < 4; row++) {
+        float3 from_corner = place_in_cell - float3(0.0f, float(row & 1u), float(row >> 1u));
+        at_low_x[row] = zn_gradient_along(zn_pcg(lattice.x + row_hashes[row]), from_corner);
+        at_high_x[row] = zn_gradient_along(zn_pcg(lattice.x + 1u + row_hashes[row]), from_corner - float3(1, 0, 0));
+    }
+    float4 along_x = mix(at_low_x, at_high_x, fade_weights.x);
+    float2 along_y = mix(along_x.xz, along_x.yw, fade_weights.y);
+    return mix(along_y.x, along_y.y, fade_weights.z);
 }
 
-// ---- Voronoi F1, Euclidean: one random point per cell (Worley 1996, general knowledge).
-// Returns the distance (x) and the nearest cell's random colour (yzw).
-static float4 zn_voronoi_f1(float3 p, float scale, float randomness) {
-  p *= scale;
-  float3 i = floor(p), f = p - i;
-  float best = 1e30f;
-  int3 cell = int3(0);
-  for (int z = -1; z <= 1; z++)
-    for (int y = -1; y <= 1; y++)
-      for (int x = -1; x <= 1; x++) {
-        int3 c = int3(x, y, z);
-        float3 r = float3(zn_pcg3d(uint3(int3(i) + c)) >> 8u) * (1.0f / 16777216.0f);
-        float3 d = float3(c) + mix(float3(0.0f), r, clamp(randomness, 0.0f, 1.0f)) - f;
-        float q = dot(d, d);
-        if (q < best) { best = q; cell = int3(i) + c; }
-      }
-  float3 col = float3(zn_pcg3d(uint3(cell) ^ uint3(0xA511E9B3u, 0x63D83595u, 0x1F1D8E33u)) >> 8u) * (1.0f / 16777215.0f);
-  return float4(sqrt(best), col);
-}
-static float zn_voronoi_distance(float4 v) { return v.x; }
-static float4 zn_voronoi_color(float4 v) { return float4(v.yzw, 1); }
+// the measured spread of Blender's output over this noise's own (0.1324 / 0.1352; docs/NODES.md)
+constant float ZN_NOISE_GAIN = 0.98f;
 
-// ---- Layer Weight. Fresnel: the unpolarised dielectric formula (Cook and Torrance 1982) with IOR 1 / (1 - blend).
-// Facing: 1 - cos^k; k(blend) is fitted to a measurement of ten blends (docs/NODES.md).
-static float zn_fresnel(float cosi, float ior) {
-  float c = abs(cosi), g2 = ior * ior - 1.0f + c * c;
-  if (g2 <= 0.0f) return 1.0f;
-  float g = sqrt(g2), a = (g - c) / (g + c), b = (c * (g + c) - 1.0f) / (c * (g - c) + 1.0f);
-  return 0.5f * a * a * (1.0f + b * b);
-}
-static float zn_layer_fresnel(thread const ZnCtx& c, float blend, float3 n) {
-  float ior = 1.0f / max(1.0f - blend, 1e-5f);
-  return zn_fresnel(dot(c.I, n), c.back > 0.5f ? 1.0f / ior : ior);
-}
-static float zn_layer_facing(thread const ZnCtx& c, float blend, float3 n) {
-  float b = clamp(blend, 0.0f, 0.99999f);
-  return 1.0f - pow(abs(dot(c.I, n)), b < 0.5f ? 2.0f * b : 0.5f / (1.0f - b));
+// How much of an octave is left after averaging over a square of `width` cells: fitted to this noise (within 0.011 up
+// to 4 cells, and Blender's own falls the same way; docs/NODES.md), then led to 0 at 8 cells so that far octaves cost
+// nothing.
+static float zn_share_left_of_octave(float width) {
+    if (width <= 0.0f) return 1.0f;
+    return pow(1.0f + pow(width * 1.399f, 2.65f), -0.3774f) * (1.0f - smoothstep(4.0f, 8.0f, width));
 }
 
-// ---- Bump: the perturbed normal (Blinn 1978, general knowledge) in surface-gradient form: N' = N - distance * surface gradient of the
-// height. The gradient is taken in the surface, not on the screen: the height is evaluated again at four points, half a
-// footprint to either side along two tangents. (h(+) - h(-)) / width is the exact mean slope across one pixel, so slopes
-// finer than the pixel cancel; the step follows the distance continuously and the tangents depend on N alone, so nothing
-// depends on the pixel grid. Measured: a quarter-pixel move changes the clay's normal 3 to 5 times less (docs/NODES.md).
-struct ZnStep { float3 e1, e2; float inv; };
-static ZnStep zn_bump_step(thread const ZnCtx& c) {
-  // without a footprint: small, but well above the rounding of P
-  float w = max(c.fp, 2e-5f * max(1.0f, max3(abs(c.P.x), abs(c.P.y), abs(c.P.z))));
-  float3 a = abs(c.N.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
-  float3 t = normalize(cross(a, c.N));
-  ZnStep s;
-  s.e1 = t * (0.5f * w);
-  s.e2 = cross(c.N, t) * (0.5f * w);
-  s.inv = 1.0f / w;
-  return s;
+// `footprint`: the pixel's width in the units of `place` before scaling. Octaves finer than the pixel fade to their
+// mean instead of sparkling, as averaging many samples in the pixel would do; a faded octave costs nothing.
+static float zn_noise(float3 place, float scale, float detail, float roughness, float lacunarity, float footprint) {
+    place *= scale;
+    footprint *= abs(scale);
+    detail = clamp(detail, 0.0f, 15.0f);
+    int whole_octaves = int(detail);
+    float last_part = detail - float(whole_octaves), weight = 1.0f, noise_sum = 0.0f, sum = 0.0f;
+    for (int octave = 0; octave <= whole_octaves + 1; octave++) {
+        float weight_here = octave <= whole_octaves ? weight : weight * last_part;
+        if (weight_here <= 0.0f) break;
+        float octave_share = zn_share_left_of_octave(footprint);
+        if (octave_share > 0.0f) sum += weight_here * octave_share * zn_perlin(place);
+        noise_sum += weight_here;
+        weight *= roughness;
+        place *= lacunarity;
+        footprint *= lacunarity;
+    }
+    return clamp(0.5f + 0.5f * ZN_NOISE_GAIN * sum / noise_sum, 0.0f, 1.0f);
 }
-static ZnCtx zn_moved(thread const ZnCtx& c, float3 d) {
-  ZnCtx m = c;
-  m.P += d;
-  m.P_obj += c.to_obj * d;
+
+// Voronoi F1, Euclidean: one random point per cell (Worley 1996, general knowledge). Returns the distance (x) and the
+// nearest cell's random colour (yzw).
+static float4 zn_voronoi_f1(float3 place, float scale, float randomness) {
+    place *= scale;
+    float3 corner = floor(place), place_in_cell = place - corner;
+    float least_distance_squared = 1e30f;
+    int3 cell = int3(0);
+    for (int z = -1; z <= 1; z++)
+        for (int y = -1; y <= 1; y++)
+            for (int x = -1; x <= 1; x++) {
+                int3 offset = int3(x, y, z);
+                float3 random = float3(zn_pcg3d(uint3(int3(corner) + offset)) >> 8u) * (1.0f / 16777216.0f);
+                float3 to_feature_point = float3(offset) + mix(
+                    float3(0.0f), random, clamp(randomness, 0.0f, 1.0f)
+                ) - place_in_cell;
+                float distance_squared = dot(to_feature_point, to_feature_point);
+                if (distance_squared < least_distance_squared) {
+                    least_distance_squared = distance_squared;
+                    cell = int3(corner) + offset;
+                }
+            }
+    float3 color =
+        float3(zn_pcg3d(uint3(cell) ^ uint3(0xA511E9B3u, 0x63D83595u, 0x1F1D8E33u)) >> 8u) * (1.0f / 16777215.0f);
+    return float4(sqrt(least_distance_squared), color);
+}
+
+static float zn_voronoi_distance(float4 distance_and_color) {
+    return distance_and_color.x;
+}
+
+static float4 zn_voronoi_color(float4 distance_and_color) {
+    return float4(distance_and_color.yzw, 1);
+}
+
+// Layer Weight. Fresnel: the unpolarised dielectric formula (Cook and Torrance 1982) with IOR 1 / (1 - blend). Facing:
+// 1 - cos^k; k(blend) is fitted to a measurement of ten blends (docs/NODES.md).
+static float zn_fresnel(float cos_view, float ior) {
+    float cosine = abs(cos_view), g_squared = ior * ior - 1.0f + cosine * cosine;
+    if (g_squared <= 0.0f) return 1.0f;
+    float g = sqrt(g_squared), a = (g - cosine) / (g + cosine),
+          b = (cosine * (g + cosine) - 1.0f) / (cosine * (g - cosine) + 1.0f);
+    return 0.5f * a * a * (1.0f + b * b);
+}
+
+static float zn_layer_fresnel(thread const ZnPoint& point, float blend, float3 normal) {
+    float ior = 1.0f / max(1.0f - blend, 1e-5f);
+    return zn_fresnel(dot(point.to_viewer, normal), point.is_back > 0.5f ? 1.0f / ior : ior);
+}
+
+static float zn_layer_facing(thread const ZnPoint& point, float blend, float3 normal) {
+    float used_blend = clamp(blend, 0.0f, 0.99999f);
+    return 1.0f -
+        pow(abs(dot(point.to_viewer, normal)), used_blend < 0.5f ? 2.0f * used_blend : 0.5f / (1.0f - used_blend));
+}
+
+// Bump: the perturbed normal (Blinn 1978, general knowledge) in surface-gradient form: new normal = normal - distance *
+// surface gradient of the height. The gradient is taken in the surface, not on the screen: the height is evaluated
+// again at four points, half a footprint to either side along two tangents. Their differences over the width are the
+// exact mean slopes across one pixel, so slopes finer than the pixel cancel; the step follows the distance continuously
+// and the tangents depend on the normal alone, so nothing depends on the pixel grid. Measured: a quarter-pixel move
+// changes the clay's normal 3 to 5 times less (docs/NODES.md).
+struct ZnBumpStep {
+    float3 half_step_1, half_step_2;
+    float inverse_width;
+};
+
+static ZnBumpStep zn_bump_step(thread const ZnPoint& point) {
+    // without a footprint: small, but well above the rounding of the place
+    float width =
+        max(point.footprint, 2e-5f * max(1.0f, max3(abs(point.place.x), abs(point.place.y), abs(point.place.z))));
+    float3 helper_axis = abs(point.normal.z) < 0.9f ? float3(0, 0, 1) : float3(1, 0, 0);
+    float3 tangent = normalize(cross(helper_axis, point.normal));
+    ZnBumpStep bump_step;
+    bump_step.half_step_1 = tangent * (0.5f * width);
+    bump_step.half_step_2 = cross(point.normal, tangent) * (0.5f * width);
+    bump_step.inverse_width = 1.0f / width;
+    return bump_step;
+}
+
+static ZnPoint zn_moved_point(thread const ZnPoint& point, float3 shift) {
+    ZnPoint moved_point = point;
+    moved_point.place += shift;
+    moved_point.place_in_object += point.to_object * shift;
 #ifdef ZN_IMAGES
-  float k1 = dot(d, c.g1), k2 = dot(d, c.g2);
-  for (int i = 0; i < ZN_MAX_ATTR; i++) m.attr[i] += c.d1[i] * k1 + c.d2[i] * k2;
+    float bary_change_1 = dot(shift, point.bary_1_gradient), bary_change_2 = dot(shift, point.bary_2_gradient);
+    for (int attribute_index = 0; attribute_index < ZN_MAX_ATTRIBUTES; attribute_index++)
+        moved_point.attributes[attribute_index] +=
+            point.attribute_slopes_1[attribute_index] * bary_change_1 +
+                point.attribute_slopes_2[attribute_index] * bary_change_2;
 #endif
-  return m;
+    return moved_point;
 }
-static float3 zn_bump(thread const ZnStep& s, float4 h, float strength, float dist, float3 n) {
-  float3 g = (normalize(s.e1) * (h.x - h.y) + normalize(s.e2) * (h.z - h.w)) * s.inv;
-  return normalize(mix(n, normalize(n - dist * g), saturate(strength)));
+
+static float3 zn_bump(
+    thread const ZnBumpStep& bump_step, float4 heights, float strength, float distance, float3 normal
+) {
+    float3 gradient = (normalize(bump_step.half_step_1) * (heights.x - heights.y) +
+                       normalize(bump_step.half_step_2) * (heights.z - heights.w)) *
+        bump_step.inverse_width;
+    return normalize(mix(normal, normalize(normal - distance * gradient), saturate(strength)));
 }
 
 #ifdef ZN_IMAGES
-// ---- Image Texture. Filtered over the pixel's footprint: graph.rs evaluates the picture's coordinate again at the ends of the footprint's two axes
-// (zn_axis1, zn_axis2: the coordinate's change along each), whatever nodes lie between, and the sampler averages along the longer one (anisotropic).
-// WIDTH: the footprint's share that one sample averages over (a pixel has several samples, which average as well; measured, not reasoned).
+// Image Texture. Filtered over the pixel's footprint: the generated code evaluates the picture's coordinate again at
+// the ends of the footprint's two axes (the steps zn_axis1 and zn_axis2 of src/graph/steps.rs: the coordinate's change
+// along each), whatever nodes lie between, and the sampler averages along the longer one (anisotropic). WIDTH: the
+// footprint's share that one sample averages over (a pixel has several samples, which average as well; measured, not
+// reasoned).
 #ifndef ZN_IMAGE_WIDTH
 #define ZN_IMAGE_WIDTH 1.0f
 #endif
-// a coordinate that is no straight function of the place can jump (a tile's edge): the smaller of the two sides' steps is the one without the jump
-static float3 zn_smaller(float3 a, float3 b) { return dot(a, a) <= dot(b, b) ? a : b; }
+// a coordinate that is no straight function of the place can jump (a tile's edge): the smaller of the two sides' steps
+// is the one without the jump
+static float3 zn_smaller_step(float3 one_side, float3 other_side) {
+    return dot(one_side, one_side) <= dot(other_side, other_side) ? one_side : other_side;
+}
 
-// EXT: 0 repeat, 1 extend, 2 clip (nothing outside), 3 mirror. NEAR: no smoothing between the picture's points when they are larger than a pixel
-#define ZN_SAMPLE(adr, magf) { constexpr sampler s(coord::normalized, address::adr, mag_filter::magf, min_filter::linear, mip_filter::linear, max_anisotropy(16)); return t.sample(s, p, gradient2d(a, b)); }
-template <int EXT, bool NEAR> static float4 zn_sample(texture2d<float> t, float2 p, float2 a, float2 b) {
-  if (EXT == 1) {
-    // Beyond the edge the picture's outermost row goes on. The small copies of the picture (mips) have an outermost row that is the mean of many: so the footprint is
-    // cut off at the edge, and where all of it lies outside, it has no width across the edge
-    float2 w = 0.5f * (abs(a.xy) + abs(b.xy)), lo = p.xy - w, hi = p.xy + w;
-    bool2 out = lo < 0.0f || hi > 1.0f;
-    float2 l = saturate(lo), h = saturate(hi), k = select(float2(1.0f), (h - l) / max(2.0f * w, 1e-20f), out);
-    p.xy = select(p.xy, 0.5f * (l + h), out); a.xy *= k; b.xy *= k;
-  }
-  p.y = 1.0f - p.y; a.y = -a.y; b.y = -b.y;      // the file's first row is the top one
-  if (EXT == 1) { if (NEAR) ZN_SAMPLE(clamp_to_edge, nearest) else ZN_SAMPLE(clamp_to_edge, linear) }
-  if (EXT == 2) { if (NEAR) ZN_SAMPLE(clamp_to_zero, nearest) else ZN_SAMPLE(clamp_to_zero, linear) }
-  if (EXT == 3) { if (NEAR) ZN_SAMPLE(mirrored_repeat, nearest) else ZN_SAMPLE(mirrored_repeat, linear) }
-  if (NEAR) ZN_SAMPLE(repeat, nearest) else ZN_SAMPLE(repeat, linear)
+// EDGE: 0 repeat, 1 extend, 2 clip (nothing outside), 3 mirror. NEAREST: no smoothing between the picture's points when
+// they are larger than a pixel.
+#define ZN_RETURN_SAMPLE(EDGE_MODE, ENLARGING)                                                                         \
+    {                                                                                                                  \
+        constexpr sampler picture_sampler(                                                                             \
+            coord::normalized, address::EDGE_MODE, mag_filter::ENLARGING, min_filter::linear, mip_filter::linear,      \
+            max_anisotropy(16)                                                                                         \
+        );                                                                                                             \
+        return picture.sample(picture_sampler, place, gradient2d(step_long, step_short));                              \
+    }
+
+template <int EDGE, bool NEAREST>
+static float4 zn_sample_picture(texture2d<float> picture, float2 place, float2 step_long, float2 step_short) {
+    if (EDGE == 1) {
+        // Beyond the edge the picture's outermost row goes on. The small copies of the picture (mips) have an outermost
+        // row that is the mean of many: so the footprint is cut off at the edge, and where all of it lies outside, it
+        // has no width across the edge.
+        float2 half_size = 0.5f * (abs(step_long.xy) + abs(step_short.xy)), low = place.xy - half_size,
+               high = place.xy + half_size;
+        bool2 is_outside = low < 0.0f || high > 1.0f;
+        float2 low_inside = saturate(low), high_inside = saturate(high),
+               share_inside =
+                   select(float2(1.0f), (high_inside - low_inside) / max(2.0f * half_size, 1e-20f), is_outside);
+        place.xy = select(place.xy, 0.5f * (low_inside + high_inside), is_outside);
+        step_long.xy *= share_inside;
+        step_short.xy *= share_inside;
+    }
+    // the file's first row is the top one
+    place.y = 1.0f - place.y;
+    step_long.y = -step_long.y;
+    step_short.y = -step_short.y;
+    if (EDGE == 1) {
+        if (NEAREST) ZN_RETURN_SAMPLE(clamp_to_edge, nearest) else ZN_RETURN_SAMPLE(clamp_to_edge, linear)
+    }
+    if (EDGE == 2) {
+        if (NEAREST) ZN_RETURN_SAMPLE(clamp_to_zero, nearest) else ZN_RETURN_SAMPLE(clamp_to_zero, linear)
+    }
+    if (EDGE == 3) {
+        if (NEAREST) ZN_RETURN_SAMPLE(mirrored_repeat, nearest) else ZN_RETURN_SAMPLE(mirrored_repeat, linear)
+    }
+    if (NEAREST) ZN_RETURN_SAMPLE(repeat, nearest) else ZN_RETURN_SAMPLE(repeat, linear)
 }
-template <int EXT, bool NEAR> static float4 zn_image(thread const ZnCtx& c, float tex, float3 p, float3 a, float3 b) {
-  return zn_sample<EXT, NEAR>(c.tex[uint(tex)].t, p.xy, a.xy, b.xy);
+
+template <int EDGE, bool NEAREST>
+static float4
+zn_image(thread const ZnPoint& point, float picture_number, float3 place, float3 step_long, float3 step_short) {
+    return zn_sample_picture<EDGE, NEAREST>(
+        point.pictures[uint(picture_number)].t, place.xy, step_long.xy, step_short.xy
+    );
 }
+
 // Box: the picture on the three pairs of sides, chosen by the normal in the object's space
-template <int EXT, bool NEAR> static float4 zn_image_box(thread const ZnCtx& c, float tex, float blend, float3 p, float3 a, float3 b) {
-  float3 n = normalize((c.back > 0.5f ? -c.N : c.N) * c.to_world);   // (row times matrix: the transpose, as a normal goes back)
-  float3 m = abs(n) / (abs(n.x) + abs(n.y) + abs(n.z));
-  // the share of each side: fitted to a black-box measurement of blends 0.2, 0.5 and 1 (mean error 0.001 to 0.006)
-  float3 w = max(m - 0.5f * (1.0f - blend) * (1.0f - min3(m.x, m.y, m.z)), 0.0f);
-  float all = w.x + w.y + w.z;
-  w = all > 0.0f ? w / all : float3(1.0f, 0.0f, 0.0f);      // (blend 0 and two sides alike: the first, as Cycles)
-  float sx = n.x < 0.0f ? -1.0f : 1.0f, sy = n.y > 0.0f ? -1.0f : 1.0f, sz = n.z > 0.0f ? -1.0f : 1.0f;
-  float4 r = 0.0f;
-  texture2d<float> t = c.tex[uint(tex)].t;
-  if (w.x > 0.0f) r += w.x * zn_sample<EXT, NEAR>(t, float2(sx < 0.0f ? 1.0f - p.y : p.y, p.z), float2(sx * a.y, a.z), float2(sx * b.y, b.z));
-  if (w.y > 0.0f) r += w.y * zn_sample<EXT, NEAR>(t, float2(sy < 0.0f ? 1.0f - p.x : p.x, p.z), float2(sy * a.x, a.z), float2(sy * b.x, b.z));
-  if (w.z > 0.0f) r += w.z * zn_sample<EXT, NEAR>(t, float2(sz < 0.0f ? 1.0f - p.y : p.y, p.x), float2(sz * a.y, a.x), float2(sz * b.y, b.x));
-  return r;
+template <int EDGE, bool NEAREST>
+static float4 zn_image_box(
+    thread const ZnPoint& point, float picture_number, float blend, float3 place, float3 step_long, float3 step_short
+) {
+    // (row times matrix: the transpose, as a normal goes back)
+    float3 normal = normalize((point.is_back > 0.5f ? -point.normal : point.normal) * point.to_world);
+    float3 axis_weights = abs(normal) / (abs(normal.x) + abs(normal.y) + abs(normal.z));
+    // the share of each side: fitted to a black-box measurement of blends 0.2, 0.5 and 1 (mean error 0.001 to 0.006)
+    float3 weights = max(
+        axis_weights - 0.5f * (1.0f - blend) * (1.0f - min3(axis_weights.x, axis_weights.y, axis_weights.z)), 0.0f
+    );
+    float weight_sum = weights.x + weights.y + weights.z;
+    // (blend 0 and two sides alike: the first, as Cycles)
+    weights = weight_sum > 0.0f ? weights / weight_sum : float3(1.0f, 0.0f, 0.0f);
+    float sign_x = normal.x < 0.0f ? -1.0f : 1.0f, sign_y = normal.y > 0.0f ? -1.0f : 1.0f,
+          sign_z = normal.z > 0.0f ? -1.0f : 1.0f;
+    float4 color = 0.0f;
+    texture2d<float> picture = point.pictures[uint(picture_number)].t;
+    if (weights.x > 0.0f)
+        color += weights.x *
+            zn_sample_picture<EDGE, NEAREST>(
+                     picture, float2(sign_x < 0.0f ? 1.0f - place.y : place.y, place.z),
+                     float2(sign_x * step_long.y, step_long.z), float2(sign_x * step_short.y, step_short.z)
+            );
+    if (weights.y > 0.0f)
+        color += weights.y *
+            zn_sample_picture<EDGE, NEAREST>(
+                     picture, float2(sign_y < 0.0f ? 1.0f - place.x : place.x, place.z),
+                     float2(sign_y * step_long.x, step_long.z), float2(sign_y * step_short.x, step_short.z)
+            );
+    if (weights.z > 0.0f)
+        color += weights.z *
+            zn_sample_picture<EDGE, NEAREST>(
+                     picture, float2(sign_z < 0.0f ? 1.0f - place.y : place.y, place.x),
+                     float2(sign_z * step_long.y, step_long.x), float2(sign_z * step_short.y, step_short.x)
+            );
+    return color;
 }
-static float zn_alpha(float4 c) { return c.a; }
 
-// ---- Normal Map, tangent space. tan: the UV map's tangent at the corners (object space) and the bitangent's sign, as the exporter wrote them.
-static float3 zn_normal_map(thread const ZnCtx& c, float strength, float4 col, float4 tan) {
-  float3 n = c.back > 0.5f ? -c.N : c.N, t = c.to_world * tan.xyz;
-  float l = length(t);
-  if (!c.bump || l < 1e-12f) return c.N;
-  float3 b = cross(n, t) * (tan.w < 0.0f ? -1.0f : 1.0f) * (determinant(c.to_world) < 0.0f ? -1.0f : 1.0f);
-  float3 m = col.rgb * 2.0f - 1.0f;
-  float3 r = normalize((t * m.x + b * m.y) / l + n * m.z);
-  r = normalize(n + (r - n) * max(strength, 0.0f));
-  if (!all(isfinite(r))) return c.N;
-  return c.back > 0.5f ? -r : r;
+static float zn_alpha(float4 color) {
+    return color.a;
+}
+
+// Normal Map, tangent space. `tangent_and_sign`: the UV map's tangent at the corners (object space) and the bitangent's
+// sign, as the exporter wrote them.
+static float3 zn_normal_map(thread const ZnPoint& point, float strength, float4 color, float4 tangent_and_sign) {
+    float3 normal = point.is_back > 0.5f ? -point.normal : point.normal,
+           tangent = point.to_world * tangent_and_sign.xyz;
+    float tangent_length = length(tangent);
+    if (!point.uses_bumps || tangent_length < 1e-12f) return point.normal;
+    float3 bitangent = cross(normal, tangent) * (tangent_and_sign.w < 0.0f ? -1.0f : 1.0f) *
+        (determinant(point.to_world) < 0.0f ? -1.0f : 1.0f);
+    float3 mapped_normal = color.rgb * 2.0f - 1.0f;
+    float3 result = normalize(
+        (tangent * mapped_normal.x + bitangent * mapped_normal.y) / tangent_length + normal * mapped_normal.z
+    );
+    result = normalize(normal + (result - normal) * max(strength, 0.0f));
+    if (!all(isfinite(result))) return point.normal;
+    return point.is_back > 0.5f ? -result : result;
 }
 #endif

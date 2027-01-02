@@ -1,0 +1,67 @@
+usage:
+  reevee render --scene DIR --out DIR [--frames a-b|a,b,c] [--samples N] [--res WxH] [--exr]
+                [--light-threshold]                      EEVEE's light cutoff (to compare with an EEVEE final;
+                                                         default: physical)
+                [--cache-rays N] [--cache-rays2 N] [--bounces N] [--texel M] [--cache-budget POINTS] [--subject-max M]
+                [--cache-dir DIR] [--cache-dir-gb G]     keep finished light caches there and use them again (2 GB;
+                                                         the oldest used go first)
+                [--cache-every N]                        while something changes, compute the light every N frames at
+                                                         most and mix between (8; 1 = every frame)
+                [--move-mix X]                           with things that move: light everywhere only every
+                                                         --cache-every-th picture; between them, where they move over
+                                                         more than X of the picture's area, on all that is seen (0 =
+                                                         off: whatever turns back asks for new light everywhere; 0.01
+                                                         is a good number)
+                [--later-rays N]                         rays of the later bounces where small bright surfaces shine,
+                                                         times --cache-rays2 (0 = 8; 1 or 2 is faster)
+                [--bright-places N]                      places on small bright surfaces that every point sends a ray
+                                                         to (0 = 1024, or 4096 for a glow; up to 4096)
+                [--lamp-groups 0|1]                      lamps that change by one common factor while objects move:
+                                                         compute their light once and scale it (1; 0: compute it anew
+                                                         each time)
+                [--cache-attach M] [--cache-full]        an object that stays within M of its place all through the
+                                                         shot keeps its light (0.02 m; 0 follows every move);
+                                                         recompute every point on each change (a test)
+                [--shade-all]                            shade all samples of every pixel in full (the default does so
+                                                         only where they differ)
+                [--shade-tol L]                          four samples may differ by this many 8-bit levels before a
+                                                         pixel is shaded in full (6)
+                [--no-lean | --lean]                     --lean is the default, --no-lean shades every edge sample by
+                                                         itself. Lean: edge and glass pixels ask for light once per
+                                                         surface, wide lamp shadows from the pixels round about
+                [--lean-tol A,B[,C,D]]                   --lean: levels a surface's samples may differ before it gets
+                                                         more samples, or all; C,D the same behind glass (10,24,4,10;
+                                                         with 10,24,10,24 a thin wire behind glass showed dashes)
+                [--no-jpeg]                              with --exr: write the EXR files only
+                [--hold]                                 prepare everything, then wait for a line on the standard
+                                                         input before the first frame; the program ends when that
+                                                         input closes
+                [--tween N]                              EXPERIMENTAL, faster films: in every group of up to N frames
+                                                         (16 is a good number) one is drawn in full; of the others
+                                                         only what the finished ones beside them do not show alike.
+                                                         Needs 16 samples; frames with depth of field, more than 31
+                                                         lamps or lamps that flicker are drawn in full (the run says
+                                                         so).
+                                                         Moving things behind two or more panes or a half clear
+                                                         surface, and mirror images seen through glass, can lose
+                                                         pieces
+                [--ahead N]                              with --hold: at most N finished pictures wait; every further
+                                                         line on the standard input says that one more was fetched
+                [--raw]                                  also write the picture as raw 8-bit RGB
+                [--hide NAME[,NAME]]                     leave objects out
+                [--spec-trace R] [--filter-width PX] [--rays] [--timing] [--no-cache] [--show-cache]
+                [--debug primary|traversal|noshadow|nosun|norefl|sun16|sunref|lamps-all|shade-map|no-tiebreak|tie-old|id|
+                         tie-all|tie-keep|tie-movers|no-place|no-close|cache-sunray|shadow-twostep[,...]]
+                [--profile FILE.json [--profile-counts]]  where the wall time goes, pass by pass; with the rays
+                                                          counted (a slower run, its times mean nothing)
+                [--ablate sun|lamps|reflections[,...]]  leave a kind out of the shading, to see what it costs
+                [--pick x,y;x,y] [--ref-probe x,y;x,y [--ref-bounces N]]
+  reevee film --out DIR [--at-once N] SCENE... [-- render options]     the scenes in this order, N on the GPU at once
+                                                        (2 from 48 GB of memory on, else 1), the next one prepared
+                                                        meanwhile; pictures in DIR/SCENE, logs in DIR/SCENE.log
+                                                        (at 2560x1440 a shot takes up to 16 GB of memory, two at once
+                                                        up to 32)
+  reevee testscene --out DIR
+  reevee shaders SCENE...                                how many different shader programs these scenes need
+  reevee exrstat FILE.exr x,y,w,h ...
+  reevee exrdiff A.exr B.exr

@@ -80,7 +80,7 @@ shape and switch between them.
 - `links`: `[from id, from socket, to id, to socket, from type, to type]`.
 - `out`: `{"surface": [node id, socket]}`.
 
-If one material has a graph, all need one. `src/graph/lower.rs` lists the node types and the settings it knows. Anything
+If one material has a graph, all need one. `src/graph/node_tables.rs` lists the node types and the settings it knows. Anything
 else is an error that names the material and the node.
 
 Two nodes read pictures, and both work beside every other node:

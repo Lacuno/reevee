@@ -1,416 +1,967 @@
-// First pass over the picture. Most pixels show one even surface: `quick_shade` gives them four samples instead of 16 and notes what is still uncertain (a shadow's edge, a lamp seen by half
-// of the samples). `render`, which shades every sample, stands here too. In: the visibility pictures (50). Out: for each pixel a colour with its lamps kept apart (QPix) and marks (qs).
+// The first pass over the picture. Most pixels show one even surface: `quick_shade` gives them four samples instead of
+// 16 and notes what is still uncertain (a shadow's edge, a lamp seen by half of the samples). `render`, which shades
+// every sample, stands here too. In: the raster pictures (50). Out: for each pixel a colour with its lamps kept apart
+// (`QuickPixel`) and its state (PIXEL_*).
 
 #if ZN_PART != 2
-// what nearly every kernel of the pictures reads: the scene, the frame, its samples
-#define SCENE_ARGS instance_acceleration_structure as [[buffer(0)]], \
-    device const packed_float3* pos [[buffer(1)]], device const packed_float3* nrm [[buffer(2)]], device const float2* uv [[buffer(3)]], device const uint* idx [[buffer(4)]], \
-    device const ushort* tmat [[buffer(5)]], device const GMesh* mesh [[buffer(6)]], device const GInst* inst [[buffer(7)]], device const uint* imat [[buffer(8)]], \
-    device const GMat* mat [[buffer(9)]], device const TexArg* tex [[buffer(10)]], device const uint2* ctri [[buffer(11)]], device const half4* cache [[buffer(12)]], \
-    constant Frame& F [[buffer(13)]], constant SampleP* SP [[buffer(14)]], device const uint* tbase [[buffer(20)]], device const uint* gobj [[buffer(21)]], \
-    device const GLight* lights [[buffer(22)]], device const float* adat [[buffer(23)]], device const uint2* atab [[buffer(25)]], device const half4* esun [[buffer(26)]], \
-    device const float2* dfg [[buffer(28)]], constant float4* par [[buffer(30)]], \
-    texture2d<float> sky [[texture(0)]], texture2d<float> skyl [[texture(1)]], texture3d<float> lut [[texture(2)]], texture2d_array<uint> vis [[texture(3)]]
-#define SCENE Scn S = { pos, nrm, uv, idx, tmat, mesh, inst, imat, mat, tex, ctri, cache, &F, tbase, gobj, lights, dfg, esun, adat, atab, par, F.acols }
-kernel void render(uint2 gid [[thread_position_in_grid]], SCENE_ARGS, device uchar4* out8 [[buffer(15)]], device float4* outf [[buffer(16)]], device float4* accum [[buffer(24)]]) {
-    if (gid.x >= F.width || gid.y >= F.height) return;
-    uint pi = gid.y * F.width + gid.x;
-    if (fl(F) & F_RESOLVE) {
-        float3 acc = accum[pi].rgb / float(F.nsamples);
-        if ((fl(F) & F_EXR) && !(fl(F) & F_DBG_ID)) outf[pi] = float4(acc, 1.0f);
-        out8[pi] = uchar4(uchar3(rint(view_transform(F, lut, acc) * 255.0f)), 255);
-        return;
+// What nearly every kernel of the pictures reads: the scene, the frame, its samples.
+#define SCENE_ARGUMENTS                                                                                                \
+    instance_acceleration_structure structure [[buffer(0)]], device const packed_float3 *positions [[buffer(1)]],      \
+        device const packed_float3 *normals [[buffer(2)]], device const float2 *uvs [[buffer(3)]],                     \
+        device const uint *indices [[buffer(4)]], device const ushort *material_slots [[buffer(5)]],                   \
+        device const MeshRecord *meshes [[buffer(6)]], device const InstanceRecord *objects [[buffer(7)]],             \
+        device const uint *material_indices [[buffer(8)]], device const MaterialRecord *materials [[buffer(9)]],       \
+        device const TexArg *textures [[buffer(10)]], device const uint2 *triangle_grids [[buffer(11)]],               \
+        device const half4 *stored_light [[buffer(12)]], constant FrameRecord &frame [[buffer(13)]],                   \
+        constant CameraSample *camera_samples [[buffer(14)]], device const uint *first_geometry [[buffer(20)]],        \
+        device const uint *object_of_geometry [[buffer(21)]], device const LampRecord *lamps [[buffer(22)]],           \
+        device const float *attribute_values [[buffer(23)]], device const uint2 *attribute_table [[buffer(25)]],       \
+        device const half4 *stored_sun [[buffer(26)]], device const float2 *reflectance_table [[buffer(28)]],          \
+        constant float4 *graph_parameters [[buffer(30)]], texture2d<float> sky [[texture(0)]],                         \
+        texture2d<float> sky_for_light [[texture(1)]], texture3d<float> color_table [[texture(2)]],                    \
+        texture2d_array<uint> raster [[texture(3)]]
+#define MAKE_SCENE                                                                                                     \
+    Scene scene = {                                                                                                    \
+        positions,                                                                                                     \
+        normals,                                                                                                       \
+        uvs,                                                                                                           \
+        indices,                                                                                                       \
+        material_slots,                                                                                                \
+        meshes,                                                                                                        \
+        objects,                                                                                                       \
+        material_indices,                                                                                              \
+        materials,                                                                                                     \
+        textures,                                                                                                      \
+        triangle_grids,                                                                                                \
+        stored_light,                                                                                                  \
+        &frame,                                                                                                        \
+        first_geometry,                                                                                                \
+        object_of_geometry,                                                                                            \
+        lamps,                                                                                                         \
+        reflectance_table,                                                                                             \
+        stored_sun,                                                                                                    \
+        attribute_values,                                                                                              \
+        attribute_table,                                                                                               \
+        graph_parameters,                                                                                              \
+        frame.attribute_count                                                                                          \
     }
-    SCENE;
-    shade_full<16>(gid, as, S, F, SP, lights, out8, outf, accum, sky, skyl, lut, vis);
+
+kernel void render(
+    uint2 pixel [[thread_position_in_grid]], SCENE_ARGUMENTS, device uchar4* picture [[buffer(15)]],
+    device float4* linear_picture [[buffer(16)]]
+) {
+    if (pixel.x >= frame.width || pixel.y >= frame.height) return;
+    MAKE_SCENE;
+    shade_full<16>(
+        pixel, structure, scene, frame, camera_samples, lamps, picture, linear_picture, sky, sky_for_light,
+        color_table, raster
+    );
 }
 
-// ------------------------------------------------------------------------------------- shade only what differs
-// `quick_shade`: a pixel whose 16 visibility samples lie on one even, opaque surface (one object, one material) gets four samples
-// spread over it. Light and shadow are kept apart: the sun by four rays to its rim, each lamp by two rays (each pixel of a 2 x 2
-// block takes other directions). `quick_decide` accepts it where the four colours agree and the 3 x 3 pixels round it on the same
-// object saw the same light: 36 rays to the sun, 18 to each lamp. Otherwise
-//   the sun's edge only:  `quick_sun`, the full path's own shadow rays (16, in a penumbra 64) on the stored colour,
-//   a lamp's edge:        `quick_shade` again, with the full path's 16 rays to each such lamp (`quick_lamps`),
-//   colours differ, edges, layers, glass:  `render_list`, the full path itself, bit for bit.
-struct QuickP { uint4 si; float4 u[4]; float4 rim[16]; };
-#define Q_VALID 1u
-#define Q_EVEN 2u        // the four colours agree
-#define Q_LAYER 16u      // seen through a pane or another layer: four full samples
-#define Q_DONE 32u       // the sky
-#define Q_MORE 64u       // a rough mirror: its mirror image's light is kept apart (QPix.pad, packed) and added by `quick_decide`: the mean of 8 x 8 pixels
-#define Q_ASK 128u       // ... and they do not help here: `mirror_more` sends 32 rays
-#define Q_MAYBE 0x400u    // ... (beside Q_ASK) only if a pixel close by shows something else
-// direction k of 4 in a pixel's mirror lobe: 256 in all in every 8 x 8 pixels, any 4 x 4 of them spread over the whole lobe
-inline float2 more_dir(uint2 g, uint k) { uint2 q = g & 7u; uint a = q.x ^ q.y, p = (a & 1u) << 5 | (q.y & 1u) << 4 | (a & 2u) << 2 | (q.y & 2u) << 1 | (a & 4u) >> 1 | q.y >> 2; return float2((float(64u * k + p) + 0.5f) / 256.0f, radical_inverse(k) + 0.25f * radical_inverse(p) + 0.002f); }
-// (qs.x, bits 10 to 15) how strong the mirror is, in steps of 7 %: only like ones share their light
-inline uint more_code(float3 w) { return (uint(int(rint(log2(max(dot(w, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f)) * 10.0f)) + 1024) & 63u) << 10; }
-inline bool more_like(uint a, uint b) { uint d = ((a >> 10) - (b >> 10)) & 63u; return (a >> 16) == (b >> 16) && (d <= 2u || d >= 62u); }
-// a colour in 32 bits: 9 bits each, one exponent
-inline uint pack_light(float3 c) { int e; frexp(max(max3(c.x, c.y, c.z), 1e-6f), e); uint3 q = uint3(clamp(rint(ldexp(c, 9 - e)), 0.0f, 511.0f)); return q.x | q.y << 9 | q.z << 18 | uint(clamp(e + 20, 0, 31)) << 27; }
-inline float3 unpack_light(uint p) { return ldexp(float3(p & 511u, (p >> 9) & 511u, (p >> 18) & 511u), int(p >> 27) - 29); }
-#define Q_SKIP 0x200u     // --tween: not drawn, only read by the pixels round it
-#define TWEEN (F.pad6 == 1u)
-#define Q_SUN(x) (((x) >> 2) & 3u)      // 0 turned away, 1 lit, 2 dark, 3 mixed
+// Shade only what differs. `quick_shade`: a pixel whose 16 samples in the raster lie on one even, opaque surface (one
+// object, one material) gets four samples spread over it. Light and shadow are kept apart: the sun by four rays to its
+// rim, each lamp by two rays (each pixel of a 2 x 2 block takes other directions). `quick_decide` accepts it where the
+// four colours agree and the 3 x 3 pixels round it on the same object saw the same light: 36 rays to the sun, 18 to
+// each lamp. Otherwise:
+//   the sun's edge only: `quick_sun`, the full path's own shadow rays (16, in a half shadow 64) on the stored colour;
+//   a lamp's edge: `quick_shade` again, with the full path's 16 rays to each such lamp (`quick_lamps`);
+//   colours that differ, edges, layers, glass: `render_list`, the full path itself, bit for bit.
+struct QuickSamples {
+    uint4 sample_indices;
+    float4 lobe_points[4];
+    float4 rim_points[16];
+};
 
-inline float3 q_ray(constant Frame& F, constant SampleP& sp, uint2 gid) {
-    float2 px = float2(gid) + 0.5f + sp.jit.xy;
-    return normalize(sp.cam_fwd.xyz + (px.x / float(F.width) - 0.5f) * sp.cam_x.xyz + (0.5f - px.y / float(F.height)) * sp.cam_y.xyz);
+#define PIXEL_SHADED 1u
+#define PIXEL_EVEN 2u     // the four colours agree
+#define PIXEL_LAYERED 16u // seen through a pane or another layer: four full samples
+#define PIXEL_SKY 32u     // the sky
+// A rough mirror: its mirror image's light is kept apart (`QuickPixel.unused`, packed) and added by `quick_decide` as
+// the mean of 8 x 8 pixels.
+#define PIXEL_KEEPS_MIRROR 64u
+#define PIXEL_ASKS_RAYS 128u      // ... and they do not help here: `mirror_more` sends 32 rays
+#define PIXEL_MAY_ASK_RAYS 0x400u // ... (beside PIXEL_ASKS_RAYS) only if a pixel close by shows something else
+
+// One of a pixel's four directions in its mirror lobe: 256 in all in every 8 x 8 pixels, any 4 x 4 of them spread over
+// the whole lobe.
+inline float2 mirror_random(uint2 pixel, uint direction_index) {
+    uint2 in_block = pixel & 7u;
+    uint differing_bits = in_block.x ^ in_block.y,
+         pattern_index = (differing_bits & 1u) << 5 | (in_block.y & 1u) << 4 | (differing_bits & 2u) << 2 | (in_block.y & 2u) << 1 |
+        (differing_bits & 4u) >> 1 | in_block.y >> 2;
+    return float2(
+        (float(64u * direction_index + pattern_index) + 0.5f) / 256.0f,
+        radical_inverse(direction_index) + 0.25f * radical_inverse(pattern_index) + 0.002f
+    );
 }
-// all samples on one even surface of one material: 1; 2: one that something shines through; 3: all in the sky; else 0
-uint q_uniform(thread const Scn& S, constant Frame& F, constant SampleP* SP, texture2d_array<uint> vis, uint2 gid, thread uint& inst) {
-    uint2 id0 = vis.read(gid, 0).xy;
-    if (id0.x == 0xffffffffu) { for (uint si = 1; si < F.nsamples; ++si) if (vis.read(gid, si).x != id0.x) return 0u; return 3u; }
-    GInst I = S.inst[id0.x]; GMesh M = S.mesh[I.mesh];
-    inst = id0.x;
-    uint m0 = mat_index(S, I, M, id0.y);
-    GMat m = S.mat[m0];
-    bool layer = (m.flags & MF_ALPHA) || m.transmission > 0.0f || ((m.flags & MF_GRAPH) && m.zlobe == LOBE_GLOSSY);
-    uint last = id0.y; bool first = true; float3 P0 = 0.0f, N0 = 0.0f;
-    for (uint si = 1; si < F.nsamples; ++si) {
-        uint2 id = vis.read(gid, si).xy;
-        if (id.x != id0.x) return 0u;
-        if (id.y == id0.y || id.y == last) continue;
-        if (first) { float3 d = q_ray(F, SP[0], gid); Hit h = vis_geom(S, id0, SP[0].cam_pos.xyz, d, N0); if (!h.ok) return 0u; P0 = SP[0].cam_pos.xyz + d * h.t; first = false; }
-        if (mat_index(S, I, M, id.y) != m0) return 0u;
-        float3 d = q_ray(F, SP[si], gid), N; Hit h = vis_geom(S, id, SP[si].cam_pos.xyz, d, N);
-        if (!h.ok || !same_plane(SP[si].cam_pos.xyz + d * h.t, N, P0, N0)) return 0u;
-        last = id.y;
+
+// How strong the mirror is, in steps of 7 % (bits 10 to 15 of the state): only like ones share their light.
+inline uint mirror_strength(float3 weight) {
+    return (uint(int(rint(log2(max(dot(weight, float3(0.2126f, 0.7152f, 0.0722f)), 1e-4f)) * 10.0f)) + 1024) & 63u)
+        << 10;
+}
+
+inline bool is_like_mirror(uint one_state_bits, uint other_state_bits) {
+    uint strength_difference = ((one_state_bits >> 10) - (other_state_bits >> 10)) & 63u;
+    return (one_state_bits >> 16) == (other_state_bits >> 16) &&
+        (strength_difference <= 2u || strength_difference >= 62u);
+}
+
+// A colour in 32 bits: 9 bits each, one exponent.
+inline uint pack_light(float3 light) {
+    int exponent;
+    frexp(max(max3(light.x, light.y, light.z), 1e-6f), exponent);
+    uint3 mantissas = uint3(clamp(rint(ldexp(light, 9 - exponent)), 0.0f, 511.0f));
+    return mantissas.x | mantissas.y << 9 | mantissas.z << 18 | uint(clamp(exponent + 20, 0, 31)) << 27;
+}
+
+inline float3 unpack_light(uint packed) {
+    return ldexp(float3(packed & 511u, (packed >> 9) & 511u, (packed >> 18) & 511u), int(packed >> 27) - 29);
+}
+
+#define PIXEL_ONLY_READ 0x200u // (--tween) not drawn, only read by the pixels round it
+// What --tween does with this picture, as in src/types.rs: it is taken from two others where it can be, or it is drawn
+// and what panes show and mirror is kept apart for the pictures between. (Either way the mirror images are summed up
+// apart.)
+#define TWEEN_IS_BLENDED 1u
+#define TWEEN_KEEPS_LAYERS 2u
+#define IS_TWEEN (frame.tween_mode_or_later_rays == TWEEN_IS_BLENDED)
+#define KEEPS_MIRROR_APART (frame.tween_mode_or_later_rays != 0u)
+#define SUN_STATE_OF(state) (((state) >> 2) & 3u) // 0 turned away, 1 lit, 2 dark, 3 mixed
+
+inline float3 camera_ray(constant FrameRecord& frame, constant CameraSample& sample, uint2 pixel) {
+    float2 pixel_place = float2(pixel) + 0.5f + sample.pixel_offset_lamp_and_lobe_numbers.xy;
+    return normalize(
+        sample.to_picture_middle.xyz + (pixel_place.x / float(frame.width) - 0.5f) * sample.picture_width_vector.xyz +
+        (0.5f - pixel_place.y / float(frame.height)) * sample.picture_height_vector.xyz
+    );
+}
+
+// What the pixel's samples show. 1: one even surface of one material; 2: one that something shines through; 3: the sky
+// in all; 0: anything else.
+uint kind_of_pixel(
+    thread const Scene& scene, constant FrameRecord& frame, constant CameraSample* camera_samples,
+    texture2d_array<uint> raster, uint2 pixel, thread uint& object_index
+) {
+    uint2 first_id = raster.read(pixel, 0).xy;
+    if (first_id.x == 0xffffffffu) {
+        for (uint sample_index = 1; sample_index < frame.sample_count; ++sample_index)
+            if (raster.read(pixel, sample_index).x != first_id.x) return 0u;
+        return 3u;
     }
-    return layer ? 2u : 1u;
-}
-// the lamp lies wholly behind the surface
-inline bool q_behind(GLight l, float3 P, float3 Ng) {
-    float r = lamp_type(l) < 1.5f ? abs(dot(l.u.xyz, Ng)) + abs(dot(l.v.xyz, Ng)) : l.v.w;
-    return dot(l.c.xyz - P, Ng) + r <= 0.0f || (lamp_type(l) < 1.5f && dot(P - l.c.xyz, l.nl.xyz) <= 0.0f);
+    InstanceRecord object = scene.objects[first_id.x];
+    MeshRecord mesh = scene.meshes[object.mesh_index];
+    object_index = first_id.x;
+    uint first_material = material_index(scene, object, mesh, first_id.y);
+    MaterialRecord material = scene.materials[first_material];
+    bool has_layer = (material.flags & MF_ALPHA) || material.transmission > 0.0f ||
+        ((material.flags & MF_GRAPH) && material.graph_lobe == LOBE_GLOSSY);
+    uint last_triangle = first_id.y;
+    bool is_first = true;
+    float3 first_place = 0.0f, first_normal = 0.0f;
+    for (uint sample_index = 1; sample_index < frame.sample_count; ++sample_index) {
+        uint2 seen_id = raster.read(pixel, sample_index).xy;
+        if (seen_id.x != first_id.x) return 0u;
+        if (seen_id.y == first_id.y || seen_id.y == last_triangle) continue;
+        if (is_first) {
+            float3 direction = camera_ray(frame, camera_samples[0], pixel);
+            Hit hit = hit_and_face_from_raster(scene, first_id, camera_samples[0].eye.xyz, direction, first_normal);
+            if (!hit.found) return 0u;
+            first_place = camera_samples[0].eye.xyz + direction * hit.distance;
+            is_first = false;
+        }
+        if (material_index(scene, object, mesh, seen_id.y) != first_material) return 0u;
+        float3 direction = camera_ray(frame, camera_samples[sample_index], pixel), N;
+        Hit hit = hit_and_face_from_raster(scene, seen_id, camera_samples[sample_index].eye.xyz, direction, N);
+        if (!hit.found ||
+            !is_same_plane(
+                camera_samples[sample_index].eye.xyz + direction * hit.distance, N, first_place, first_normal
+            ))
+            return 0u;
+        last_triangle = seen_id.y;
+    }
+    return has_layer ? 2u : 1u;
 }
 
-// A lamp's 16 rays, shared between neighbours: each pixel of a 2 x 2 block traces 4 of them itself (`quick_lampbits`); ray j of the
-// others is taken from the pixels round it where at least two on the same face traced it and all of them agree, else traced here.
-// Ray j starts at sample j and ends at the lamp's point j in every pixel, so this is the full path's own sum wherever they are right.
-inline float3 q_lamp_ray(uint si, uint2 gid, GLight l, instance_acceleration_structure as, thread const Scn& S, constant Frame& F, constant SampleP* SP, texture2d_array<uint> vis) {
-    constant SampleP& sp = SP[si];
-    float3 d = q_ray(F, sp, gid), Ng, tg; Hit h = vis_geom(S, vis.read(gid, si).xy, sp.cam_pos.xyz, d, Ng);
-    float3 P = sp.cam_pos.xyz + d * h.t, o = P + Ng * (1e-4f + 2e-6f * length(P));
-    light_target(l, P, sp.lsmp.xy, tg);
-    float3 dv = tg - o; float dist = length(dv);
-    return dist > 1e-6f ? transmittance(as, S, o, dv / dist, dist * 0.9999f, M_SH_OPAQUE, M_SH_TRANSP) : float3(1.0f);
+// The lamp lies wholly behind the surface.
+inline bool is_lamp_behind(LampRecord lamp, float3 place, float3 face_normal) {
+    float lamp_half_extent = kind_of_lamp(lamp) < 1.5f
+        ? abs(dot(lamp.side_u_and_shadow.xyz, face_normal)) + abs(dot(lamp.side_v_and_radius.xyz, face_normal))
+        : lamp.side_v_and_radius.w;
+    return dot(lamp.center_and_kind.xyz - place, face_normal) + lamp_half_extent <= 0.0f ||
+        (kind_of_lamp(lamp) < 1.5f && dot(place - lamp.center_and_kind.xyz, lamp.direction_and_cone.xyz) <= 0.0f);
 }
-#ifdef ZN_SOFT
-inline float3 soft_from(float3 P, float3 Ng) { return P + Ng * (1e-4f + 2e-6f * length(P)); }
+
+// A lamp's 16 rays, shared between neighbours: each pixel of a 2 x 2 block traces 4 of them itself (`quick_lamp_rays`).
+// Ray j of the others is taken from the pixels round it where at least two on the same face traced it and all of them
+// agree, else traced here. Ray j starts at sample j and ends at the lamp's point j in every pixel, so this is the full
+// path's own sum wherever they are right.
+inline float3 lamp_ray_of_sample(
+    uint sample_index, uint2 pixel, LampRecord lamp, instance_acceleration_structure structure,
+    thread const Scene& scene, constant FrameRecord& frame, constant CameraSample* camera_samples,
+    texture2d_array<uint> raster
+) {
+    constant CameraSample& sample = camera_samples[sample_index];
+    float3 direction = camera_ray(frame, sample, pixel), face_normal, target;
+    Hit hit =
+        hit_and_face_from_raster(scene, raster.read(pixel, sample_index).xy, sample.eye.xyz, direction, face_normal);
+    float3 place = sample.eye.xyz + direction * hit.distance,
+           ray_start = place + face_normal * (1e-4f + 2e-6f * length(place));
+    aim_at_lamp(lamp, place, sample.lamp_place_and_shutter_time.xy, target);
+    float3 to_target = target - ray_start;
+    float distance = length(to_target);
+    return distance > 1e-6f
+        ? transmittance(
+              structure, scene, ray_start, to_target / distance, distance * 0.9999f, MASK_SHADOW_OPAQUE,
+              MASK_SHADOW_CLEAR
+          )
+        : float3(1.0f);
+}
+#ifdef ZN_SOFT_LAMP_COUNT
+inline float3 start_of_soft_ray(float3 place, float3 face_normal) {
+    return place + face_normal * (1e-4f + 2e-6f * length(place));
+}
+
 // all 16 rays known and of one mind
-inline bool soft_whole(uint known, float3 sum) { return known == 0xffffu && (sum.y < 0.03f || sum.y > 15.97f); }
+inline bool is_all_or_nothing(uint known_ray_bits, float3 sum) {
+    return known_ray_bits == 0xffffu && (sum.y < 0.03f || sum.y > 15.97f);
+}
 #endif
-// what a pixel's four rays per lamp found, up to three lamps: x = their numbers (5 bits each, 31: none) and the panes' tint; y, z, w: four rays, a
-// byte each, the green that comes through. Panes of one glass dim red and blue by fixed powers of the green, however many
-// there are: 8 bits for each power, in 1/64 (0: no pane met)
-inline uint q_slot(uint x, uint li) { return (x & 31u) == li ? 1u : ((x >> 5) & 31u) == li ? 2u : ((x >> 10) & 31u) == li ? 3u : 0u; }
-inline float3 q_tint(uint x, uint v) { float g = float(v) / 255.0f; return v == 0u || v == 255u ? float3(g) : float3(pow(g, float((x >> 15) & 255u) / 64.0f), g, pow(g, float((x >> 23) & 255u) / 64.0f)); }
-inline uint q_key(float3 N) { uint3 n = uint3(rint((N + 1.0f) * 15.5f)); return ((n.x * 1024u + n.y * 32u + n.z) & 0xffffu) << 16; }
-// the known rays; sum: what they let through in all (0..1 each, in 1/255)
-uint q_shared(uint2 gid, uint li, constant Frame& F, device const uint4* qv, device const uint4* qs, thread float3& sum) {
-    uint pi = gid.y * F.width + gid.x, key = qs[pi].x >> 16, ok = 0u;
-    uint val[9], pix = 0u, tint = 0u;      // the 3 x 3 pixels' four rays, a byte each
-    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x, ++pix) {
-        int2 g = int2(gid) + int2(x, y);
-        val[pix] = 0u;
-        if (any(g < 0) || g.x >= int(F.width) || g.y >= int(F.height)) continue;
-        uint k = uint(g.y) * F.width + uint(g.x); uint4 v = qv[k];
-        uint slot = q_slot(v.x, li), tn = v.x >> 15;
-        if ((lean(F) & 1u) && slot == 0u && (qs[k].x >> 16) == key && (qs[k].x & (Q_VALID | Q_LAYER | Q_DONE)) == Q_VALID && !((qs[k].w >> li) & 1u) && ((qs[k].y ^ qs[k].z) >> li & 1u)) {     // (a pixel that is sure: all four seen, or all blocked)
-            val[pix] = (qs[k].y >> li) & 1u ? 0xffffffffu : 0u; ok |= 1u << pix; continue;
+// What a pixel's four rays to each lamp found, for up to three lamps. x: their numbers (5 bits each, 31: none) and the
+// panes' tint. y, z, w: four rays, a byte each, the green that comes through. Panes of one glass dim red and blue by
+// fixed powers of the green, however many there are: 8 bits for each power, in 1/64 (0: no pane met).
+inline uint slot_of_lamp(uint packed, uint lamp_index) {
+    return (packed & 31u) == lamp_index        ? 1u
+        : ((packed >> 5) & 31u) == lamp_index  ? 2u
+        : ((packed >> 10) & 31u) == lamp_index ? 3u
+                                                : 0u;
+}
+
+inline float3 tint_of_ray(uint packed_tint, uint green_byte) {
+    float green_share = float(green_byte) / 255.0f;
+    return green_byte == 0u || green_byte == 255u
+        ? float3(green_share)
+        : float3(
+              pow(green_share, float((packed_tint >> 15) & 255u) / 64.0f), green_share, pow(
+                  green_share, float((packed_tint >> 23) & 255u) / 64.0f
+              )
+          );
+}
+
+inline uint id_of_face(float3 normal) {
+    uint3 normal_steps = uint3(rint((normal + 1.0f) * 15.5f));
+    return ((normal_steps.x * 1024u + normal_steps.y * 32u + normal_steps.z) & 0xffffu) << 16;
+}
+
+// Which of a lamp's 16 rays are known from the pixels round this one. `sum`: what they let through in all.
+uint rays_of_neighbours(
+    uint2 pixel, uint lamp_index, constant FrameRecord& frame, device const uint4* lamp_rays,
+    device const uint4* pixel_states, thread float3& sum
+) {
+    uint pixel_index = pixel.y * frame.width + pixel.x, face_id = pixel_states[pixel_index].x >> 16,
+        usable_neighbour_bits = 0u;
+    uint rays_of[9], place_in_square = 0u, packed_tint = 0u; // the 3 x 3 pixels' four rays, a byte each
+    for (int y = -1; y <= 1; ++y)
+        for (int x = -1; x <= 1; ++x, ++place_in_square) {
+            int2 other_pixel = int2(pixel) + int2(x, y);
+            rays_of[place_in_square] = 0u;
+            if (any(other_pixel < 0) || other_pixel.x >= int(frame.width) || other_pixel.y >= int(frame.height))
+                continue;
+            uint other_index = uint(other_pixel.y) * frame.width + uint(other_pixel.x);
+            uint4 other_rays = lamp_rays[other_index];
+            uint slot_index = slot_of_lamp(other_rays.x, lamp_index), other_tint = other_rays.x >> 15;
+            // (a pixel that is sure: all four seen, or all blocked)
+            if ((lean_bits_of(frame) & 1u) && slot_index == 0u && (pixel_states[other_index].x >> 16) == face_id &&
+                (pixel_states[other_index].x & (PIXEL_SHADED | PIXEL_LAYERED | PIXEL_SKY)) == PIXEL_SHADED &&
+                !((pixel_states[other_index].w >> lamp_index) & 1u) &&
+                ((pixel_states[other_index].y ^ pixel_states[other_index].z) >> lamp_index & 1u)) {
+                rays_of[place_in_square] = (pixel_states[other_index].y >> lamp_index) & 1u ? 0xffffffffu : 0u;
+                usable_neighbour_bits |= 1u << place_in_square;
+                continue;
+            }
+            if (slot_index == 0u || (pixel_states[other_index].x >> 16) != face_id) continue;
+            if (other_tint) {
+                if (packed_tint == 0u)
+                    packed_tint = other_rays.x;
+                else if (abs(int(other_tint & 255u) - int((packed_tint >> 15) & 255u)) > 4 ||
+                         abs(int(other_tint >> 8) - int(packed_tint >> 23)) > 4)
+                    continue;
+            }
+            rays_of[place_in_square] = other_rays[slot_index];
+            usable_neighbour_bits |= 1u << place_in_square;
         }
-        if (slot == 0u || (qs[k].x >> 16) != key) continue;
-        if (tn) { if (tint == 0u) tint = v.x; else if (abs(int(tn & 255u) - int((tint >> 15) & 255u)) > 4 || abs(int(tn >> 8) - int(tint >> 23)) > 4) continue; }
-        val[pix] = v[slot]; ok |= 1u << pix;
-    }
-    uint ph = (gid.x & 1u) + 2u * (gid.y & 1u), known = 0u;
+    uint place_in_four = (pixel.x & 1u) + 2u * (pixel.y & 1u), known_ray_bits = 0u;
     sum = 0.0f;
-    // --lean: where the shadow's edge is wider than the 3 x 3 pixels, their rays together are the 16, one pixel of blur in the shadow alone
-    if ((lean(F) & 1u) && ((ok >> 4) & 1u)) {
-        const uint wt[9] = { 1u, 2u, 1u, 2u, 4u, 2u, 1u, 2u, 1u };
-        float w[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; float3 s4[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; uint lo = 1020u, hi = 0u;
-        for (uint p = 0; p < 9u; ++p) if ((ok >> p) & 1u) {
-            uint c = (p == 4u ? 0u : (p == 3u || p == 5u) ? 1u : (p == 1u || p == 7u) ? 2u : 3u), n = 0u; float3 a = 0.0f;
-            for (uint j = 0; j < 4u; ++j) { uint b = (val[p] >> (8u * j)) & 255u; n += b; a += q_tint(tint, b); }
-            lo = min(lo, n); hi = max(hi, n); w[c] += float(wt[p]); s4[c] += float(wt[p]) * a;
-        }
-        if (hi - lo <= 520u && w[0] > 0.0f && w[1] > 0.0f && w[2] > 0.0f && w[3] > 0.0f) {
-            for (uint c = 0; c < 4u; ++c) sum += s4[c] / w[c];
+    // (--lean) Where the shadow's edge is wider than the 3 x 3 pixels, their rays together are the 16, one pixel of
+    // blur in the shadow alone.
+    if ((lean_bits_of(frame) & 1u) && ((usable_neighbour_bits >> 4) & 1u)) {
+        const uint weight_of[9] = {1u, 2u, 1u, 2u, 4u, 2u, 1u, 2u, 1u};
+        float weight_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float3 light_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint lowest_green = 1020u, highest_green = 0u;
+        for (uint neighbour_index = 0; neighbour_index < 9u; ++neighbour_index)
+            if ((usable_neighbour_bits >> neighbour_index) & 1u) {
+                uint ray_place =
+                         (neighbour_index == 4u                        ? 0u
+                              : (neighbour_index == 3u || neighbour_index == 5u) ? 1u
+                              : (neighbour_index == 1u || neighbour_index == 7u) ? 2u
+                                                             : 3u),
+                     green_sum = 0u;
+                float3 passed_light = 0.0f;
+                for (uint ray = 0; ray < 4u; ++ray) {
+                    uint byte = (rays_of[neighbour_index] >> (8u * ray)) & 255u;
+                    green_sum += byte;
+                    passed_light += tint_of_ray(packed_tint, byte);
+                }
+                lowest_green = min(lowest_green, green_sum);
+                highest_green = max(highest_green, green_sum);
+                weight_sum[ray_place] += float(weight_of[neighbour_index]);
+                light_sum[ray_place] += float(weight_of[neighbour_index]) * passed_light;
+            }
+        if (highest_green - lowest_green <= 520u && weight_sum[0] > 0.0f && weight_sum[1] > 0.0f &&
+            weight_sum[2] > 0.0f &&
+            weight_sum[3] > 0.0f) {
+            for (uint ray_place = 0; ray_place < 4u; ++ray_place)
+                sum += light_sum[ray_place] / weight_sum[ray_place];
             return 0xffffu;
         }
     }
     // the pixels of the other three kinds: left and right, above and below, the corners
-    const uint3 pair[4] = { uint3(4u, 4u, ph), uint3(3u, 5u, ph ^ 1u), uint3(1u, 7u, ph ^ 2u), uint3(0u, 8u, ph ^ 3u) };
-    for (uint c = 0; c < 4u; ++c) {
-        uint a = pair[c].x, b = pair[c].y;
-        if (!((ok >> a) & (ok >> b) & 1u)) continue;
-        bool four = c == 3u && ((ok >> 2) & (ok >> 6) & 1u);
-        for (uint j = 0; j < 4u; ++j) {
-            int p = int((val[a] >> (8u * j)) & 255u), q = int((val[b] >> (8u * j)) & 255u);
-            int lo = min(p, q), hi = max(p, q);
-            if (four) { int u = int((val[2] >> (8u * j)) & 255u), v = int((val[6] >> (8u * j)) & 255u); lo = min3(lo, u, v); hi = max3(hi, u, v); }
-            if (hi - lo > 2) continue;
-            known |= 1u << (4u * j + pair[c].z); sum += q_tint(tint, uint(p));
+    const uint3 pair_of[4] = {
+        uint3(4u, 4u, place_in_four), uint3(3u, 5u, place_in_four ^ 1u), uint3(1u, 7u, place_in_four ^ 2u),
+        uint3(0u, 8u, place_in_four ^ 3u)
+    };
+    for (uint ray_place = 0; ray_place < 4u; ++ray_place) {
+        uint place_a = pair_of[ray_place].x, place_b = pair_of[ray_place].y;
+        if (!((usable_neighbour_bits >> place_a) & (usable_neighbour_bits >> place_b) & 1u)) continue;
+        bool has_four = ray_place == 3u && ((usable_neighbour_bits >> 2) & (usable_neighbour_bits >> 6) & 1u);
+        for (uint ray = 0; ray < 4u; ++ray) {
+            int ray_a = int((rays_of[place_a] >> (8u * ray)) & 255u),
+                ray_b = int((rays_of[place_b] >> (8u * ray)) & 255u);
+            int lowest_green = min(ray_a, ray_b), highest_green = max(ray_a, ray_b);
+            if (has_four) {
+                int ray_c = int((rays_of[2] >> (8u * ray)) & 255u), ray_d = int((rays_of[6] >> (8u * ray)) & 255u);
+                lowest_green = min3(lowest_green, ray_c, ray_d);
+                highest_green = max3(highest_green, ray_c, ray_d);
+            }
+            if (highest_green - lowest_green > 2) continue;
+            known_ray_bits |= 1u << (4u * ray + pair_of[ray_place].z);
+            sum += tint_of_ray(packed_tint, uint(ray_a));
         }
     }
-    return known;
+    return known_ray_bits;
 }
 
-// the lamps in `refine` with all 16 rays; the missing ones one after the other, whatever the lamp (the GPU's threads stay together)
-void q_refine(uint2 gid, instance_acceleration_structure as, thread const Scn& S, constant Frame& F, constant SampleP* SP, device const GLight* lights, texture2d_array<uint> vis,
-              uint refine, device const uint4* qv, device const uint4* qs, thread float3* T) {
-    uint miss[32], m = refine, cur = 32u;
-    while (m) {
-        uint li = ctz(m); m &= m - 1u;
-        uint kn = q_shared(gid, li, F, qv, qs, T[li]); miss[li] = ~kn & 0xffffu;
-#ifdef ZN_SOFT
-        if (!soft_whole(kn, T[li])) { miss[li] = 0xffffu; T[li] = 0.0f; }
+// The lamps in `lamps_to_refine` with all 16 rays. The missing ones one after the other, whatever the lamp (so the
+// GPU's threads stay together).
+void refine_lamps(
+    uint2 pixel, instance_acceleration_structure structure, thread const Scene& scene, constant FrameRecord& frame,
+    constant CameraSample* camera_samples, device const LampRecord* lamps, texture2d_array<uint> raster,
+    uint lamps_to_refine,
+    device const uint4* lamp_rays, device const uint4* pixel_states, thread float3* passed_light
+) {
+    uint missing_ray_bits[32], lamps_left = lamps_to_refine, current_lamp = 32u;
+    while (lamps_left) {
+        uint lamp_index = ctz(lamps_left);
+        lamps_left &= lamps_left - 1u;
+        uint known_ray_bits = rays_of_neighbours(
+            pixel, lamp_index, frame, lamp_rays, pixel_states, passed_light[lamp_index]
+        );
+        missing_ray_bits[lamp_index] = ~known_ray_bits & 0xffffu;
+#ifdef ZN_SOFT_LAMP_COUNT
+        if (!is_all_or_nothing(known_ray_bits, passed_light[lamp_index])) {
+            missing_ray_bits[lamp_index] = 0xffffu;
+            passed_light[lamp_index] = 0.0f;
+        }
 #endif
     }
-    m = refine;
+    lamps_left = lamps_to_refine;
     while (true) {
-        while (m && (cur == 32u || miss[cur] == 0u)) { cur = ctz(m); m &= m - 1u; }
-        if (cur == 32u || miss[cur] == 0u) break;
-        uint si = ctz(miss[cur]); miss[cur] &= miss[cur] - 1u;
-#ifdef ZN_SOFT
-        float3 d = q_ray(F, SP[si], gid), Ng; Hit h = vis_geom(S, vis.read(gid, si).xy, SP[si].cam_pos.xyz, d, Ng);
-        T[cur] += soft_rays(si, soft_from(SP[si].cam_pos.xyz + d * h.t, Ng), lights[cur], as, S);
+        while (lamps_left && (current_lamp == 32u || missing_ray_bits[current_lamp] == 0u)) {
+            current_lamp = ctz(lamps_left);
+            lamps_left &= lamps_left - 1u;
+        }
+        if (current_lamp == 32u || missing_ray_bits[current_lamp] == 0u) break;
+        uint sample_index = ctz(missing_ray_bits[current_lamp]);
+        missing_ray_bits[current_lamp] &= missing_ray_bits[current_lamp] - 1u;
+#ifdef ZN_SOFT_LAMP_COUNT
+        float3 direction = camera_ray(frame, camera_samples[sample_index], pixel), face_normal;
+        Hit hit = hit_and_face_from_raster(
+            scene, raster.read(pixel, sample_index).xy, camera_samples[sample_index].eye.xyz, direction, face_normal
+        );
+        passed_light[current_lamp] += light_of_soft_lamp(
+            sample_index, start_of_soft_ray(
+                camera_samples[sample_index].eye.xyz + direction * hit.distance, face_normal
+            ),
+            lamps[current_lamp], structure, scene
+        );
 #else
-        T[cur] += q_lamp_ray(si, gid, lights[cur], as, S, F, SP, vis);
+        passed_light[current_lamp] +=
+            lamp_ray_of_sample(
+                sample_index, pixel, lamps[current_lamp], structure, scene, frame, camera_samples, raster
+            );
 #endif
     }
-    m = refine;
-    while (m) { uint li = ctz(m); m &= m - 1u; T[li] /= float(F.nsamples); }
+    lamps_left = lamps_to_refine;
+    while (lamps_left) {
+        uint lamp_index = ctz(lamps_left);
+        lamps_left &= lamps_left - 1u;
+        passed_light[lamp_index] /= float(frame.sample_count);
+    }
 }
 
-// the ray a pixel sends first: five neighbours in a row and two rows ask different parts of the lamp, so a shadow line that only some parts throw is met
-// (only the pixels of a chessboard send one, so along a row it counts every second one: with x itself half of the parts would never be asked)
-inline uint q_first(uint2 g) { return (5u * (g.x >> 1) + 7u * g.y) & 15u; }
-// refine: bits of the lamps that get all 16 rays
-bool q_shade(uint2 gid, instance_acceleration_structure as, thread const Scn& S, constant Frame& F, constant SampleP* SP, constant QuickP& Q, device const GLight* lights,
-             texture2d<float> sky, texture2d<float> skyl, texture3d<float> lut, texture2d_array<uint> vis, uint inst, uint refine, thread QPix& out, thread uint4& st, uint2 sure, uint2 own, device const uint4* qv = nullptr, device const uint4* qs = nullptr) {
-    uint phase = (gid.x & 1u) + 2u * (gid.y & 1u);
-    uint nl = F.nlights;
-    float3 ray[4], T[32]; Hit hit[4]; float3 Ng0 = 0.0f, P0 = 0.0f;
-    for (uint k = 0; k < 4u; ++k) {
-        constant SampleP& sp = SP[Q.si[k]];
-        ray[k] = q_ray(F, sp, gid);
-        float3 Ng; hit[k] = vis_geom(S, vis.read(gid, Q.si[k]).xy, sp.cam_pos.xyz, ray[k], Ng);
-        if (!hit[k].ok) return false;
-        hit[k].cov = 1.0f;
-        float3 P = sp.cam_pos.xyz + ray[k] * hit[k].t;
-        if (k == 0u) { P0 = P; Ng0 = Ng; }
+// The ray that a pixel sends first. Five neighbours in a row and two rows ask different parts of the lamp, so a shadow
+// line that only some parts throw is met. (Only the pixels of a chessboard send one, so along a row it counts every
+// second one: with x itself half of the parts would never be asked.)
+inline uint first_ray_of(uint2 pixel) {
+    return (5u * (pixel.x >> 1) + 7u * pixel.y) & 15u;
+}
+
+// Shades a pixel with four samples. `lamps_to_refine`: bits of the lamps that get all 16 rays.
+bool shade_four_samples(
+    uint2 pixel, instance_acceleration_structure structure, thread const Scene& scene, constant FrameRecord& frame,
+    constant CameraSample* camera_samples, constant QuickSamples& quick_samples, device const LampRecord* lamps,
+    texture2d<float> sky, texture2d<float> sky_for_light, texture3d<float> color_table, texture2d_array<uint> raster,
+    uint objects, uint lamps_to_refine, thread QuickPixel& result, thread uint4& state, uint2 sure_lamp_bits,
+    uint2 own_ray_bits,
+    device const uint4* lamp_rays = nullptr, device const uint4* pixel_states = nullptr
+) {
+    uint place_in_four = (pixel.x & 1u) + 2u * (pixel.y & 1u);
+    uint lamp_count = frame.lamp_count;
+    float3 directions[4], passed_of[32];
+    Hit hits[4];
+    float3 first_face_normal = 0.0f, first_place = 0.0f;
+    for (uint sample_index = 0; sample_index < 4u; ++sample_index) {
+        constant CameraSample& sample_record = camera_samples[quick_samples.sample_indices[sample_index]];
+        directions[sample_index] = camera_ray(frame, sample_record, pixel);
+        float3 face_normal;
+        hits[sample_index] = hit_and_face_from_raster(
+            scene, raster.read(pixel, quick_samples.sample_indices[sample_index]).xy, sample_record.eye.xyz,
+            directions[sample_index], face_normal
+        );
+        if (!hits[sample_index].found) return false;
+        hits[sample_index].coverage = 1.0f;
+        float3 place = sample_record.eye.xyz + directions[sample_index] * hits[sample_index].distance;
+        if (sample_index == 0u) {
+            first_place = place;
+            first_face_normal = face_normal;
+        }
     }
-    // the lamps: seen, blocked, or not the same everywhere
-    uint on = 0u, off = 0u, mixed = 0u, dark = 0u, kown = (q_first(gid) & 3u) == phase ? q_first(gid) >> 2 : 9u;      // (dark: not seen by any of the four, its light kept all the same)
-    uint bl = lamps_blocked(S, lit_face(as, S, hit[0], ray[0]));
-    float3 Tr[32]; uchar rays[32]; uint srays = 16u;
-    if (refine) q_refine(gid, as, S, F, SP, lights, vis, refine, qv, qs, Tr);
-    // `live`: the lamps that may send light here. Only they are looked at from here on: most of a scene's 25 are known to be blocked
-    uint live = 0u; off = sure.y & ~sure.x;
-    float lamp_max[32]; float3 lamp_sum[32];
-    for (uint m = ((1u << nl) - 1u) & ~off; m; m &= m - 1u) {
-        uint li = ctz(m);
-        GLight l = lights[li];
-        T[li] = 1.0f; rays[li] = 0; lamp_max[li] = 0.0f; lamp_sum[li] = 0.0f; live |= 1u << li;
-        if (l.p.z > 0.5f) continue;
-        uint bit = 1u << li;
-        if (l.u.w < 0.5f) { on |= bit; rays[li] = 31u; continue; }       // (without a shadow it is seen everywhere. It was marked neither seen nor blocked, so the edge pixels round this one took it as dark)
-        if (q_behind(l, P0, Ng0)) { live &= ~bit; continue; }
-        if (refine & bit) {
-            T[li] = Tr[li]; if (max3(T[li].x, T[li].y, T[li].z) <= 0.0f) live &= ~bit;
+    // The lamps: seen, blocked, or not the same everywhere. `hidden_lamp_bits`: not seen by any of the four, its light
+    // kept all the same.
+    uint lit_lamp_bits = 0u, dark_lamp_bits = 0u, mixed_lamp_bits = 0u, hidden_lamp_bits = 0u,
+         own_ray = (first_ray_of(pixel) & 3u) == place_in_four ? first_ray_of(pixel) >> 2 : 9u;
+    uint said_blocked_lamp_bits = blocked_lamp_bits_at(
+        scene, face_with_light(structure, scene, hits[0], directions[0])
+    );
+    float3 refined_lamp_light[32];
+    uchar ray_bits_of[32];
+    uint sun_ray_count = 16u;
+    if (lamps_to_refine)
+        refine_lamps(
+            pixel, structure, scene, frame, camera_samples, lamps, raster, lamps_to_refine, lamp_rays, pixel_states,
+            refined_lamp_light
+        );
+    // `live_lamp_bits`: the lamps that may send light here. Only they are looked at from here on: most of a scene's 25
+    // are known to be blocked.
+    uint live_lamp_bits = 0u;
+    dark_lamp_bits = sure_lamp_bits.y & ~sure_lamp_bits.x;
+    float lamp_max[32];
+    float3 lamp_sum[32];
+    for (uint lamps_left = ((1u << lamp_count) - 1u) & ~dark_lamp_bits; lamps_left; lamps_left &= lamps_left - 1u) {
+        uint lamp_index = ctz(lamps_left);
+        LampRecord lamp = lamps[lamp_index];
+        passed_of[lamp_index] = 1.0f;
+        ray_bits_of[lamp_index] = 0;
+        lamp_max[lamp_index] = 0.0f;
+        lamp_sum[lamp_index] = 0.0f;
+        live_lamp_bits |= 1u << lamp_index;
+        if (lamp.slot_area_and_cutoff.z > 0.5f) continue;
+        uint lamp_bit = 1u << lamp_index;
+        // (without a shadow it is seen everywhere; marked neither seen nor blocked, the edge pixels round this one
+        // would take it as dark)
+        if (lamp.side_u_and_shadow.w < 0.5f) {
+            lit_lamp_bits |= lamp_bit;
+            ray_bits_of[lamp_index] = 31u;
             continue;
         }
-        if ((sure.x & sure.y) >> li & 1u) { T[li] = 0.5f; continue; }       // (too faint for a ray)
-        if ((sure.x >> li) & 1u) { on |= bit; rays[li] = 31u; continue; }
-        bool hint = li < 16u && ((bl >> li) & 1u);
-        // four of the full path's 16 rays; the other three pixels of the block trace the others (thin bars before a lamp show there)
-        float3 a = 0.0f, sumT = 0.0f; bool same = true;
-        uint nr = hint ? 2u : 4u, rb = 16u; bool dim = false;       // (two where the cache calls the lamp blocked)
-        for (uint k = 0; k < nr; ++k) {
-            float3 t = k == kown && (((own.x ^ own.y) >> li) & 1u) ? float3((own.x >> li) & 1u) : q_lamp_ray(4u * k + phase, gid, l, as, S, F, SP, vis);
-            sumT += t;
-            if (min3(t.x, t.y, t.z) >= 0.998f) rb |= 1u << k; else if (max3(t.x, t.y, t.z) > 1e-3f) rb = 0u;      // (rb: these rays for `quick_lampbits`; 0: not kept)
-            if (rb == 0u) dim = true;
-            if (k == 0u) a = t; else same = same && same_T(a, t);
+        if (is_lamp_behind(lamp, first_place, first_face_normal)) {
+            live_lamp_bits &= ~lamp_bit;
+            continue;
         }
-        T[li] = sumT / float(nr);
-        rays[li] = nr == 4u && !dim ? uchar(rb) : 0;
-        if (!same) mixed |= bit;
-        else if (max3(a.x, a.y, a.z) <= 1e-3f) { T[li] = 0.0f; if (hint || li >= 16u) off |= bit; else if (lean(F) & 32u) { off |= bit; dark |= bit; } else mixed |= bit; }
-        else if (min3(a.x, a.y, a.z) >= 0.98f) on |= bit;
-        else { on |= bit; off |= bit; }      // through a pane
-        if (max3(T[li].x, T[li].y, T[li].z) <= 0.0f && !((mixed | dark) & bit)) live &= ~bit;
+        if (lamps_to_refine & lamp_bit) {
+            passed_of[lamp_index] = refined_lamp_light[lamp_index];
+            if (max3(passed_of[lamp_index].x, passed_of[lamp_index].y, passed_of[lamp_index].z) <= 0.0f)
+                live_lamp_bits &= ~lamp_bit;
+            continue;
+        }
+        // (too faint for a ray)
+        if ((sure_lamp_bits.x & sure_lamp_bits.y) >> lamp_index & 1u) {
+            passed_of[lamp_index] = 0.5f;
+            continue;
+        }
+        if ((sure_lamp_bits.x >> lamp_index) & 1u) {
+            lit_lamp_bits |= lamp_bit;
+            ray_bits_of[lamp_index] = 31u;
+            continue;
+        }
+        bool is_said_blocked = lamp_index < 16u && ((said_blocked_lamp_bits >> lamp_index) & 1u);
+        // four of the full path's 16 rays; the other three pixels of the block trace the others (thin bars before a
+        // lamp show there)
+        float3 first_passed = 0.0f, passed_sum = 0.0f;
+        bool is_same = true;
+        // (two where the stored light calls the lamp blocked)
+        uint ray_count = is_said_blocked ? 2u : 4u, ray_bits = 16u;
+        bool is_dimmed = false;
+        for (uint ray_index = 0; ray_index < ray_count; ++ray_index) {
+            float3 passed_light = ray_index == own_ray && (((own_ray_bits.x ^ own_ray_bits.y) >> lamp_index) & 1u)
+                ? float3((own_ray_bits.x >> lamp_index) & 1u)
+                : lamp_ray_of_sample(
+                      4u * ray_index + place_in_four, pixel, lamp, structure, scene, frame, camera_samples, raster
+                  );
+            passed_sum += passed_light;
+            // (`ray_bits`: these rays for `quick_lamp_rays`; 0: not kept)
+            if (min3(passed_light.x, passed_light.y, passed_light.z) >= 0.998f)
+                ray_bits |= 1u << ray_index;
+            else if (max3(passed_light.x, passed_light.y, passed_light.z) > 1e-3f)
+                ray_bits = 0u;
+            if (ray_bits == 0u) is_dimmed = true;
+            if (ray_index == 0u)
+                first_passed = passed_light;
+            else
+                is_same = is_same && is_same_light(first_passed, passed_light);
+        }
+        passed_of[lamp_index] = passed_sum / float(ray_count);
+        ray_bits_of[lamp_index] = ray_count == 4u && !is_dimmed ? uchar(ray_bits) : 0;
+        if (!is_same)
+            mixed_lamp_bits |= lamp_bit;
+        else if (max3(first_passed.x, first_passed.y, first_passed.z) <= 1e-3f) {
+            passed_of[lamp_index] = 0.0f;
+            if (is_said_blocked || lamp_index >= 16u)
+                dark_lamp_bits |= lamp_bit;
+            else if (lean_bits_of(frame) & 32u) {
+                dark_lamp_bits |= lamp_bit;
+                hidden_lamp_bits |= lamp_bit;
+            } else
+                mixed_lamp_bits |= lamp_bit;
+        } else if (min3(first_passed.x, first_passed.y, first_passed.z) >= 0.98f)
+            lit_lamp_bits |= lamp_bit;
+        // through a pane
+        else {
+            lit_lamp_bits |= lamp_bit;
+            dark_lamp_bits |= lamp_bit;
+        }
+        if (max3(passed_of[lamp_index].x, passed_of[lamp_index].y, passed_of[lamp_index].z) <= 0.0f &&
+            !((mixed_lamp_bits | hidden_lamp_bits) & lamp_bit))
+            live_lamp_bits &= ~lamp_bit;
     }
-    float3 dsum = 0.0f, sum = 0.0f, sunsum = 0.0f, lo = 1e9f, hi = -1e9f;
-    float3 t0 = 0.0f; uint nsun = 0u, sun = 0u; bool same = true;
-    float3 msum = 0.0f, lo0 = 1e9f, hi0 = -1e9f; uint wide = 0u; bool more = false, ask = false, maybe = false; uint flat = 0u; float blur = 0.0f; float3 wsum = 0.0f;      // (the mirror images' share; the rest without it)
-    for (uint k = 0; k < 4u; ++k) {
-        constant SampleP& sp = SP[Q.si[k]];
-        Hit h = hit[k];
-        float3 d = ray[k], V = -d, sun_dir = sp.sun.xyz, L = 0.0f, Ls = 0.0f;
-        Surf s = surface(S, h, d, h.t, Look{ h.t * F.pixel_angle, float4(sp.cam_pos.xyz, 1.0f) });
-        if (s.transmission > 0.0f || s.lobe == LOBE_GLOSSY || (s.graph && max3(s.behind.x, s.behind.y, s.behind.z) > 0.0f)) return false;
-        float3 Nm = shine_normal(s.N, s.Ng, d); float NoV = max(dot(Nm, V), 1e-4f);
-        float f0d = (s.ior - 1.0f) / (s.ior + 1.0f); f0d *= f0d * 2.0f * s.spec;
-        float3 f0 = mix(float3(f0d), s.base, s.metallic), f90 = float3(1.0f);
-        float2 eb = env_brdf(S, NoV, s.rough);
-        float3 Es = spec_albedo(f0, eb), msg = ms_gain(f0, eb);
-        float dspec = 1.0f - spec_albedo(float3(f0d), eb).x;
-        if (s.lobe != LOBE_PRINCIPLED) { f90 = f0; Es = f0; msg = float3(1.0f / max(eb.x + eb.y, 0.05f)); dspec = 1.0f; }
-        float3 diffw = s.base * (1.0f - s.metallic) * dspec;
-        float eps = 1e-4f + 2e-6f * length(s.P), rs = max(s.rough, 0.08f), Tb = s.bsdf;
-        L += s.emission;
-        if (fl(F) & F_SUN) {
-            float NoL = dot(s.N, sun_dir);
-            if (NoL > 0.0f && dot(s.Ng, sun_dir) > 0.0f) {
-                Ls = Tb * F.sun_irr.rgb * NoL * (diffw / PI + msg * ggx_spec(s.N, V, sun_dir, rs, f0, f90));
-                if (refine == 0u) {
-                    // (four of the 64 parts of the sun's disc, others in each pixel of a 4 x 4 block, for `q_sun`)
-                    float3 sd = (lean(F) & 8u) ? SP[4u * k + phase].sun16[((gid.x >> 1) & 1u) + 2u * ((gid.y >> 1) & 1u) + 4u * ((gid.x >> 2) & 1u) + 8u * ((gid.y >> 2) & 1u)].xyz : Q.rim[4u * k + ((k + phase) & 3u)].xyz;
-                    float3 t = ((sure.x | sure.y) >> 31) ? float3(sure.x >> 31) : transmittance(as, S, s.P + s.Ng * eps, sd, INFINITY, M_SH_OPAQUE, M_SH_TRANSP);
-                    if (min3(t.x, t.y, t.z) >= 0.998f) srays += srays & 16u ? 1u : 0u; else if (max3(t.x, t.y, t.z) > 1e-3f) srays = 0u;
-                    if (nsun == 0u) t0 = t; else if (any(abs(t - t0) > 0.02f)) same = false;
+    float3 color_sum = 0.0f, sum = 0.0f, sunlight_sum = 0.0f, lowest_light = 1e9f, highest_light = -1e9f;
+    float3 first_sun_passed = 0.0f;
+    uint sun_count = 0u, sun_state = 0u;
+    bool is_same = true;
+    // (the mirror images' share; the rest without it)
+    float3 mirror_sum = 0.0f, lowest_rest = 1e9f, highest_rest = -1e9f;
+    uint wide_count = 0u;
+    bool keeps_mirror = false, asks_rays = false, may_ask = false;
+    uint flat_count = 0u;
+    float mirror_pixels = 0.0f;
+    float3 mirror_weight_sum = 0.0f;
+    for (uint sample_index = 0; sample_index < 4u; ++sample_index) {
+        constant CameraSample& sample_record = camera_samples[quick_samples.sample_indices[sample_index]];
+        Hit hit = hits[sample_index];
+        float3 direction = directions[sample_index], to_eye = -direction,
+            to_sun = sample_record.sun_direction_and_lobe_number.xyz,
+               light = 0.0f, sunlight = 0.0f;
+        Surface surface = surface_at(
+            scene, hit, direction, hit.distance,
+            RayView{hit.distance * frame.pixel_angle, float4(sample_record.eye.xyz, 1.0f)}
+        );
+        if (surface.transmission > 0.0f || surface.lobe == LOBE_GLOSSY ||
+            (surface.is_from_graph && max3(surface.behind.x, surface.behind.y, surface.behind.z) > 0.0f))
+            return false;
+        float3 mirror_normal = normal_for_mirror(surface.normal, surface.face_normal, direction);
+        float cos_view = max(dot(mirror_normal, to_eye), 1e-4f);
+        float f0_matt = (surface.ior - 1.0f) / (surface.ior + 1.0f);
+        f0_matt *= f0_matt * 2.0f * surface.specular;
+        float3 f0 = mix(float3(f0_matt), surface.base_color, surface.metallic), f90 = float3(1.0f);
+        float2 reflectance = reflectance_of_lobe(scene, cos_view, surface.roughness);
+        float3 mirrored_reflectance = reflectance_with_f0(f0, reflectance),
+            bounce_gain = gain_of_more_bounces(f0, reflectance);
+        float left_for_matt = 1.0f - reflectance_with_f0(float3(f0_matt), reflectance).x;
+        if (surface.lobe != LOBE_PRINCIPLED) {
+            f90 = f0;
+            mirrored_reflectance = f0;
+            bounce_gain = float3(1.0f / max(reflectance.x + reflectance.y, 0.05f));
+            left_for_matt = 1.0f;
+        }
+        float3 matt_color = surface.base_color * (1.0f - surface.metallic) * left_for_matt;
+        float ray_start_lift = 1e-4f + 2e-6f * length(surface.place),
+            highlight_roughness = max(surface.roughness, 0.08f),
+              body_weight = surface.surface_weight;
+        light += surface.emission;
+        if (flags_of(frame) & F_SUN) {
+            float cos_sun = dot(surface.normal, to_sun);
+            if (cos_sun > 0.0f && dot(surface.face_normal, to_sun) > 0.0f) {
+                sunlight = body_weight * frame.sun_irradiance.rgb * cos_sun *
+                    (matt_color / PI +
+                     bounce_gain * ggx_highlight(surface.normal, to_eye, to_sun, highlight_roughness, f0, f90));
+                if (lamps_to_refine == 0u) {
+                    // (four of the 64 parts of the sun's disc, others in each pixel of a 4 x 4 block, for `wide_sun`)
+                    float3 sun_direction = (lean_bits_of(frame) & 8u)
+                        ? camera_samples[4u * sample_index + place_in_four]
+                              .wide_penumbra_directions
+                                  [((pixel.x >> 1) & 1u) + 2u * ((pixel.y >> 1) & 1u) + 4u * ((pixel.x >> 2) & 1u) +
+                                   8u * ((pixel.y >> 2) & 1u)]
+                              .xyz
+                        : quick_samples.rim_points[4u * sample_index + ((sample_index + place_in_four) & 3u)].xyz;
+                    float3 sun_passed = ((sure_lamp_bits.x | sure_lamp_bits.y) >> 31)
+                        ? float3(sure_lamp_bits.x >> 31)
+                        : transmittance(
+                              structure, scene, surface.place + surface.face_normal * ray_start_lift, sun_direction,
+                              INFINITY,
+                              MASK_SHADOW_OPAQUE, MASK_SHADOW_CLEAR
+                          );
+                    if (min3(sun_passed.x, sun_passed.y, sun_passed.z) >= 0.998f)
+                        sun_ray_count += sun_ray_count & 16u ? 1u : 0u;
+                    else if (max3(sun_passed.x, sun_passed.y, sun_passed.z) > 1e-3f)
+                        sun_ray_count = 0u;
+                    if (sun_count == 0u)
+                        first_sun_passed = sun_passed;
+                    else if (any(abs(sun_passed - first_sun_passed) > 0.02f))
+                        is_same = false;
                 }
-                nsun++;
+                sun_count++;
             }
         }
-        Hit hc = lit_face(as, S, h, ray[k]);
-        float3 E = (fl(F) & F_CACHE) ? cache_at(S, hc.inst, hc.prim, hc.bary, hc.front) : F.ambient.rgb * PI;
-        E *= sky_share(s.N, s.Ng);
-        float3 wd = Tb * max(diffw, Es), mirror = 0.0f; bool shine = false;
-        for (uint m = max3(wd.x, wd.y, wd.z) > 0.003f ? live : 0u; m; m &= m - 1u) {
-            uint li = ctz(m); if (lights[li].p.z > 0.5f) continue;
-            float3 Ld, v; float so;
-            float3 e = light_irr(as, S, lights[li], s.P, s.N, s.Ng, eps, sp.lsmp.xy, Ld, so, float3(1.0f), v, max3(E.x, E.y, E.z));
-            float3 w = Tb * diffw / PI;
-            if (so > 0.0f) w += Tb * msg * ggx_spec(s.N, V, Ld, rs, f0, f90);
-            float3 c = w * e;
-            lamp_max[li] = max(lamp_max[li], max3(c.x, c.y, c.z)); lamp_sum[li] += c;
-            L += c * T[li];
+        Hit lit_hit = face_with_light(structure, scene, hit, directions[sample_index]);
+        float3 arriving_light = (flags_of(frame) & F_STORED_LIGHT)
+            ? stored_light_at(scene, lit_hit.instance_index, lit_hit.triangle_index, lit_hit.bary, lit_hit.is_front)
+            : frame.ambient_light.rgb * PI;
+        arriving_light *= share_of_stored_light(surface.normal, surface.face_normal);
+        float3 most_shown = body_weight * max(matt_color, mirrored_reflectance), mirror_light = 0.0f;
+        bool has_lamp_shine = false;
+        bool is_body_shown = max3(most_shown.x, most_shown.y, most_shown.z) > 0.003f;
+        for (uint lamps_left = is_body_shown ? live_lamp_bits : 0u; lamps_left; lamps_left &= lamps_left - 1u) {
+            uint lamp_index = ctz(lamps_left);
+            if (lamps[lamp_index].slot_area_and_cutoff.z > 0.5f) continue;
+            float3 to_lamp, unused_visibility;
+            float has_highlight;
+            float3 unshadowed_light = light_of_lamp(
+                structure, scene, lamps[lamp_index], surface.place, surface.normal, surface.face_normal, ray_start_lift,
+                sample_record.lamp_place_and_shutter_time.xy, to_lamp, has_highlight, float3(1.0f), unused_visibility,
+                max3(arriving_light.x, arriving_light.y, arriving_light.z)
+            );
+            float3 lamp_weight = body_weight * matt_color / PI;
+            if (has_highlight > 0.0f)
+                lamp_weight += body_weight * bounce_gain *
+                    ggx_highlight(surface.normal, to_eye, to_lamp, highlight_roughness, f0, f90);
+            float3 lamp_light = lamp_weight * unshadowed_light;
+            lamp_max[lamp_index] = max(lamp_max[lamp_index], max3(lamp_light.x, lamp_light.y, lamp_light.z));
+            lamp_sum[lamp_index] += lamp_light;
+            light += lamp_light * passed_of[lamp_index];
         }
-        L += Tb * diffw * E / PI;
-        if (s.lobe != LOBE_DIFFUSE) {
-            float3 wr = Tb * Es * shine_cut(Nm, s.N, s.Ng), Lenv = E / PI;
-            if (s.rough < F.spec_rough_trace && !(fl(F) & F_DBG_NOREFL) && max3(wr.x, wr.y, wr.z) > 0.004f) {
-                wr *= metal_cut(s, d); mirror = wr; wsum += 0.25f * wr;
-                float ar = max(s.rough * s.rough, 1e-4f), u1 = Q.u[k].x, u2 = Q.u[k].y, far = 0.0f;
-                bool lies = MORE_ON && ar >= MORE_AR && dot(s.N, s.Ng) > 0.9999f; if (lies) { float2 u = more_dir(gid, k); u1 = u.x; u2 = u.y; }
-                float th = atan(ar * sqrt(u1 / max(1.0f - u1, 1e-6f))), ph = 2.0f * PI * u2;
-                float3 R = reflect(d, tangent_dir(Nm, float3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th))));
-                if (dot(R, s.Ng) <= 0.0f) R = reflect(d, Nm);
-                Lenv = shade_simple(as, S, sky, skyl, s.P + s.Ng * eps, R, h.t, sun_dir, sp.lsmp.xy, sp.cam_pos.xyz, 0.5f * ar, &far);
+        light += body_weight * matt_color * arriving_light / PI;
+        if (surface.lobe != LOBE_DIFFUSE) {
+            float3 mirror_weight =
+                       body_weight * mirrored_reflectance * share_outside_face(
+                           mirror_normal, surface.normal, surface.face_normal
+                       ),
+                   light_around = arriving_light / PI;
+            if (surface.roughness < frame.roughest_mirror && !(flags_of(frame) & F_NO_REFLECTIONS) &&
+                max3(mirror_weight.x, mirror_weight.y, mirror_weight.z) > 0.004f) {
+                mirror_weight *= share_of_turned_metal(surface, direction);
+                mirror_light = mirror_weight;
+                mirror_weight_sum += 0.25f * mirror_weight;
+                float alpha = max(surface.roughness * surface.roughness, 1e-4f),
+                      random_1 = quick_samples.lobe_points[sample_index].x,
+                      random_2 = quick_samples.lobe_points[sample_index].y,
+                      mirror_distance = 0.0f;
+                bool is_flat = HAS_ROUGH_MIRRORS && alpha >= LEAST_ALPHA_FOR_MORE_RAYS &&
+                    dot(surface.normal, surface.face_normal) > 0.9999f;
+                if (is_flat) {
+                    float2 random = mirror_random(pixel, sample_index);
+                    random_1 = random.x;
+                    random_2 = random.y;
+                }
+                float tilt_angle = atan(
+                    alpha * sqrt(random_1 / max(1.0f - random_1, 1e-6f))
+                ), turn_angle = 2.0f * PI * random_2;
+                float3 mirrored_direction = reflect(
+                    direction,
+                    direction_around(
+                        mirror_normal, float3(
+                            sin(tilt_angle) * cos(turn_angle), sin(tilt_angle) * sin(turn_angle), cos(tilt_angle)
+                        )
+                    )
+                );
+                if (dot(mirrored_direction, surface.face_normal) <= 0.0f)
+                    mirrored_direction = reflect(direction, mirror_normal);
+                light_around = shade_simple(
+                    structure, scene, sky, sky_for_light, surface.place + surface.face_normal * ray_start_lift,
+                    mirrored_direction, hit.distance, to_sun, sample_record.lamp_place_and_shutter_time.xy,
+                    sample_record.eye.xyz,
+                    0.5f * alpha, &mirror_distance
+                );
                 // (the lobe is wider than what the pixels round it span)
-                float px = MORE_ON && ar >= MORE_AR ? 2.0f * ar * far / (F.pixel_angle * (h.t + far)) : 0.0f; wide += px > 4.0f ? 1u : 0u; flat += lies ? 1u : 0u; blur = max(blur, px);
+                float mirror_pixels_here = HAS_ROUGH_MIRRORS && alpha >= LEAST_ALPHA_FOR_MORE_RAYS
+                    ? 2.0f * alpha * mirror_distance / (frame.pixel_angle * (hit.distance + mirror_distance))
+                    : 0.0f;
+                wide_count += mirror_pixels_here > 4.0f ? 1u : 0u;
+                flat_count += is_flat ? 1u : 0u;
+                mirror_pixels = max(mirror_pixels, mirror_pixels_here);
             } else {
-                wr = Tb * rough_albedo(S, s, d, f0, Es);
-#ifdef ZN_LAMPSEE
-                bool lies = dot(s.N, s.Ng) > 0.9999f; mirror = Tb * msg * lamps_shine(as, S, s, V, eps, lies ? more_dir(gid, k) : sp.lsmp.xy, f0, f90); wsum += 0.25f * Tb * Es; flat += lies ? 1u : 0u; wide++; blur = 99.0f; shine = true;
+                mirror_weight = body_weight * mirrored_share_of_rough(
+                    scene, surface, direction, f0, mirrored_reflectance
+                );
+#ifdef ZN_MIRRORS_SHOW_LAMPS
+                bool is_flat = dot(surface.normal, surface.face_normal) > 0.9999f;
+                mirror_light = body_weight * bounce_gain *
+                    shine_of_lamps(
+                             structure, scene, surface, to_eye, ray_start_lift,
+                             is_flat ? mirror_random(pixel, sample_index)
+                                 : sample_record.lamp_place_and_shutter_time.xy, f0, f90
+                    );
+                mirror_weight_sum += 0.25f * body_weight * mirrored_reflectance;
+                flat_count += is_flat ? 1u : 0u;
+                wide_count++;
+                mirror_pixels = 99.0f;
+                has_lamp_shine = true;
 #endif
             }
-            if (shine) L += wr * Lenv + mirror; else { L += wr * Lenv; mirror *= Lenv; }
+            if (has_lamp_shine)
+                light += mirror_weight * light_around + mirror_light;
+            else {
+                light += mirror_weight * light_around;
+                mirror_light *= light_around;
+            }
         }
-        if ((fl(F) & F_HAZE) && s.haze) { float fac = (1.0f - exp(-h.t / F.haze_dist)) * F.haze.w; L = mix(L, F.haze.rgb, fac); Ls *= 1.0f - fac; mirror *= 1.0f - fac; }
-        if (!all(isfinite(L)) || !all(isfinite(Ls))) return false;
-        sum += L; sunsum += Ls; dsum += Tb * (diffw + Es) + s.emission;
-        lo = min(lo, L + Ls); hi = max(hi, L + Ls);
-        if (MORE_ON) { msum += mirror; float3 rest = L + Ls - mirror; lo0 = min(lo0, rest); hi0 = max(hi0, rest); }
+        if ((flags_of(frame) & F_HAZE) && surface.gets_haze) {
+            float haze_share = (1.0f - exp(-hit.distance / frame.haze_distance)) * frame.haze_color.w;
+            light = mix(light, frame.haze_color.rgb, haze_share);
+            sunlight *= 1.0f - haze_share;
+            mirror_light *= 1.0f - haze_share;
+        }
+        if (!all(isfinite(light)) || !all(isfinite(sunlight))) return false;
+        sum += light;
+        sunlight_sum += sunlight;
+        color_sum += body_weight * (matt_color + mirrored_reflectance) + surface.emission;
+        lowest_light = min(lowest_light, light + sunlight);
+        highest_light = max(highest_light, light + sunlight);
+        if (HAS_ROUGH_MIRRORS) {
+            mirror_sum += mirror_light;
+            float3 rest_is_even = light + sunlight - mirror_light;
+            lowest_rest = min(lowest_rest, rest_is_even);
+            highest_rest = max(highest_rest, rest_is_even);
+        }
     }
-    if (nsun > 0u) sun = nsun < 4u || !same ? 3u : (min3(t0.x, t0.y, t0.z) >= 0.98f ? 1u : (max3(t0.x, t0.y, t0.z) <= 1e-3f ? 2u : 3u));
-    dsum *= 0.25f;
-    out.a = float4(sum * 0.25f, dsum.r + 0.5f * dsum.g); out.b = float4(sunsum * 0.25f, dsum.b + 0.5f * dsum.g);   // (.w: the surface's own colour, for a look at the neighbours)
+    if (sun_count > 0u)
+        sun_state = sun_count < 4u || !is_same
+            ? 3u
+            : (min3(first_sun_passed.x, first_sun_passed.y, first_sun_passed.z) >= 0.98f
+                   ? 1u
+                   : (max3(first_sun_passed.x, first_sun_passed.y, first_sun_passed.z) <= 1e-3f ? 2u : 3u));
+    color_sum *= 0.25f;
+    // (.w: the surface's own colour, for a look at the neighbours)
+    result.rest = float4(sum * 0.25f, color_sum.r + 0.5f * color_sum.g);
+    result.sunlight = float4(sunlight_sum * 0.25f, color_sum.b + 0.5f * color_sum.g);
     // the four colours agree on the screen, with the sun and without it
-    float3 dl = view_transform(F, lut, hi) - view_transform(F, lut, lo);
-    bool even = max3(dl.x, dl.y, dl.z) * 255.0f * 16.0f <= float(F.pad3);
-    // A rough mirror: four directions, the same in every pixel, draw four sharp images. A flat face's pixels take turns with 64 directions, 8 x 8 of them have 256 (`mirror_mean`);
-    // on a curved or uneven one `mirror_more` sends 32 rays where the four differ. The mirror image's light is kept apart
-    // (too narrow a lobe for the mean of 8 x 8 pixels: the turns would show as dots)
-    bool narrow = flat == 4u && blur < 12.0f; if (narrow) flat = 0u;
-    if (MORE_ON && (flat == 4u || (wide == 4u && !even) || narrow)) {
-        maybe = narrow && max3(dl.x, dl.y, dl.z) * 255.0f <= 1.5f;      // (its four agree: `mirror_mean` asks the pixels round it)
-        dl = view_transform(F, lut, hi0 + 0.25f * msum) - view_transform(F, lut, lo0 + 0.25f * msum);
-        bool rest = max3(dl.x, dl.y, dl.z) * 255.0f * 16.0f <= float(F.pad3); more = flat == 4u || rest || narrow; ask = flat != 4u; even = rest;
+    float3 display_difference = view_transform(
+        frame, color_table, highest_light
+    ) - view_transform(frame, color_table, lowest_light);
+    bool is_even =
+        max3(
+            display_difference.x, display_difference.y, display_difference.z
+        ) * 255.0f * 16.0f <= float(frame.tolerance_or_is_listed);
+    // A rough mirror: four directions, the same in every pixel, draw four sharp images. A flat face's pixels take turns
+    // with 64 directions, 8 x 8 of them have 256 (`mirror_mean`). On a curved or uneven one `mirror_more` sends 32 rays
+    // where the four differ. The mirror image's light is kept apart. (Too narrow a lobe for the mean of 8 x 8 pixels:
+    // the turns would show as dots.)
+    bool is_narrow = flat_count == 4u && mirror_pixels < 12.0f;
+    if (is_narrow) flat_count = 0u;
+    if (HAS_ROUGH_MIRRORS && (flat_count == 4u || (wide_count == 4u && !is_even) || is_narrow)) {
+        // (its four agree: `mirror_mean` asks the pixels round it)
+        may_ask = is_narrow && max3(display_difference.x, display_difference.y, display_difference.z) * 255.0f <= 1.5f;
+        display_difference = view_transform(frame, color_table, highest_rest + 0.25f * mirror_sum) -
+            view_transform(frame, color_table, lowest_rest + 0.25f * mirror_sum);
+        bool rest_is_even =
+            max3(
+                display_difference.x, display_difference.y, display_difference.z
+            ) * 255.0f * 16.0f <= float(frame.tolerance_or_is_listed);
+        keeps_mirror = flat_count == 4u || rest_is_even || is_narrow;
+        asks_rays = flat_count != 4u;
+        is_even = rest_is_even;
     }
-    out.pad = MORE_ON ? pack_light(0.25f * msum) : 0u; if (more) out.a.rgb -= 0.25f * msum;
+    result.unused = HAS_ROUGH_MIRRORS ? pack_light(0.25f * mirror_sum) : 0u;
+    if (keeps_mirror) result.rest.rgb -= 0.25f * mirror_sum;
     // a lamp that adds less than 1/400 of the pixel's light needs no exact edge
-    float3 tot = out.a.rgb;
-    float floor_l = 0.0025f * max3(tot.x, tot.y, tot.z);
-    for (uint m = live; m; m &= m - 1u) { uint li = ctz(m); if (lamp_max[li] <= floor_l && !((off >> li) & 1u)) { on &= ~(1u << li); off &= ~(1u << li); mixed &= ~(1u << li); } else if ((mixed >> li) & 1u) { on &= ~(1u << li); off &= ~(1u << li); } }
-    out.ids = 0xffffffffu; out.rays = 0u; out.sun = 0u;
-    if (refine == 0u) {
-        uint n = 0u;
-        uint first = (mixed | dark) & live, second = (on | off) & ~(mixed | dark) & live;       // (the uncertain ones first)
-        for (; (first | second) && n < Q_KEPT; ) {
-            uint li = ctz(first ? first : second); if (first) first &= first - 1u; else second &= second - 1u;
-            if ((!((mixed >> li) & 1u) && max3(T[li].x, T[li].y, T[li].z) - min3(T[li].x, T[li].y, T[li].z) > 0.015f)) continue;
-            float3 c = 0.25f * lamp_sum[li];
-            if (max3(c.x, c.y, c.z) > 6e4f || (lamp_max[li] <= 0.0f && ((off >> li) & 1u))) continue;       // (blocked without a doubt: its light was not worked out)
-            out.c[n] = half4(half3(c), half(T[li].y));
-            out.ids = (out.ids & ~(31u << (5u * n))) | (li << (5u * n));
-            if (lean(F) & 8u) out.rays |= uint(rays[li]) << (5u * n);
-            out.a.rgb -= float3(out.c[n].rgb) * T[li].y; n++;
+    float3 total_light = result.rest.rgb;
+    float least_light = 0.0025f * max3(total_light.x, total_light.y, total_light.z);
+    for (uint lamps_left = live_lamp_bits; lamps_left; lamps_left &= lamps_left - 1u) {
+        uint lamp_index = ctz(lamps_left);
+        if (lamp_max[lamp_index] <= least_light && !((dark_lamp_bits >> lamp_index) & 1u)) {
+            lit_lamp_bits &= ~(1u << lamp_index);
+            dark_lamp_bits &= ~(1u << lamp_index);
+            mixed_lamp_bits &= ~(1u << lamp_index);
+        } else if ((mixed_lamp_bits >> lamp_index) & 1u) {
+            lit_lamp_bits &= ~(1u << lamp_index);
+            dark_lamp_bits &= ~(1u << lamp_index);
         }
     }
-    if ((lean(F) & 8u) && refine == 0u && nsun == 4u && (srays & 16u)) out.sun = srays + 1u - 16u;       // (1 + how many of the four see the sun; 0: not known)
-    // (a mixed lamp has neither bit, but is counted: the state's bits 8..)
-    st = uint4(Q_VALID | (even ? Q_EVEN : 0u) | (more ? Q_MORE : 0u) | (ask ? Q_ASK : 0u) | (more ? (ask ? (maybe ? Q_MAYBE : 0u) : more_code(wsum)) : 0u) | (sun << 2) | q_key(Ng0), on, off, mixed);
+    result.lamp_indices = 0xffffffffu;
+    result.rays = 0u;
+    result.sun_count = 0u;
+    if (lamps_to_refine == 0u) {
+        uint kept_count = 0u;
+        // (the uncertain ones first)
+        uint first_lamps = (mixed_lamp_bits | hidden_lamp_bits) & live_lamp_bits,
+            other_lamps = (lit_lamp_bits | dark_lamp_bits) & ~(mixed_lamp_bits | hidden_lamp_bits) & live_lamp_bits;
+        for (; (first_lamps | other_lamps) && kept_count < KEPT_LAMP_COUNT;) {
+            uint lamp_index = ctz(first_lamps ? first_lamps : other_lamps);
+            if (first_lamps)
+                first_lamps &= first_lamps - 1u;
+            else
+                other_lamps &= other_lamps - 1u;
+            if ((!((mixed_lamp_bits >> lamp_index) & 1u) &&
+                 max3(passed_of[lamp_index].x, passed_of[lamp_index].y, passed_of[lamp_index].z) -
+                         min3(passed_of[lamp_index].x, passed_of[lamp_index].y, passed_of[lamp_index].z) >
+                     0.015f))
+                continue;
+            float3 kept_light = 0.25f * lamp_sum[lamp_index];
+            // (blocked without a doubt: its light was not worked out)
+            if (max3(kept_light.x, kept_light.y, kept_light.z) > 6e4f ||
+                (lamp_max[lamp_index] <= 0.0f && ((dark_lamp_bits >> lamp_index) & 1u)))
+                continue;
+            result.lamps[kept_count] = half4(half3(kept_light), half(passed_of[lamp_index].y));
+            result.lamp_indices =
+                (result.lamp_indices & ~(31u << (5u * kept_count))) | (lamp_index << (5u * kept_count));
+            if (lean_bits_of(frame) & 8u) result.rays |= uint(ray_bits_of[lamp_index]) << (5u * kept_count);
+            result.rest.rgb -= float3(result.lamps[kept_count].rgb) * passed_of[lamp_index].y;
+            kept_count++;
+        }
+    }
+    // (1 + how many of the four see the sun; 0: not known)
+    if ((lean_bits_of(frame) & 8u) && lamps_to_refine == 0u && sun_count == 4u && (sun_ray_count & 16u))
+        result.sun_count = sun_ray_count + 1u - 16u;
+    // (a mixed lamp has neither bit, but is counted: bits 8.. of the state)
+    state = uint4(
+        PIXEL_SHADED | (is_even ? PIXEL_EVEN : 0u) | (keeps_mirror ? PIXEL_KEEPS_MIRROR : 0u) |
+            (asks_rays ? PIXEL_ASKS_RAYS : 0u) |
+            (keeps_mirror ? (asks_rays ? (may_ask ? PIXEL_MAY_ASK_RAYS : 0u) : mirror_strength(mirror_weight_sum))
+                          : 0u) |
+            (sun_state << 2) | id_of_face(first_face_normal),
+        lit_lamp_bits, dark_lamp_bits, mixed_lamp_bits
+    );
     return true;
 }
 
-inline float3 q_lamps(device const QPix& q) {
-    float3 c = 0.0f;
-    for (uint n = 0; n < Q_KEPT && ((q.ids >> (5u * n)) & 31u) != 31u; ++n) c += float3(q.c[n].rgb) * q.c[n].w;
-    return c;
-}
-inline void q_write(uint pi, float3 acc, constant Frame& F, texture3d<float> lut, device uchar4* out8, device float4* outf) {
-    if (fl(F) & F_EXR) outf[pi] = float4(acc, 1.0f);
-    out8[pi] = uchar4(uchar3(rint(view_transform(F, lut, acc) * 255.0f)), 255);
+inline float3 light_of_kept_lamps(device const QuickPixel& quick_pixel) {
+    float3 light = 0.0f;
+    for (uint kept_index = 0;
+         kept_index < KEPT_LAMP_COUNT && ((quick_pixel.lamp_indices >> (5u * kept_index)) & 31u) != 31u; ++kept_index)
+        light += float3(quick_pixel.lamps[kept_index].rgb) * quick_pixel.lamps[kept_index].w;
+    return light;
 }
 
-inline uint q_append(device atomic_uint* args, uint list) {
-    uint at = atomic_fetch_add_explicit(&args[list * 4u + 3u], 1u, memory_order_relaxed);
-    if (at % (list == 0u ? 2u : list == 3u ? 16u : list == 4u ? 1u : 32u) == 0u)       // (the full list: 16 threads per pixel, the layers': two)
-        atomic_fetch_add_explicit(&args[list * 4u], 1u, memory_order_relaxed);
-    return at;
+inline void write_pixel(
+    uint pixel_index, float3 light, constant FrameRecord& frame, texture3d<float> color_table, device uchar4* picture,
+    device float4* linear_picture
+) {
+    if (flags_of(frame) & F_EXR) linear_picture[pixel_index] = float4(light, 1.0f);
+    picture[pixel_index] = uchar4(uchar3(rint(view_transform(frame, color_table, light) * 255.0f)), 255);
 }
-// --lean: before anything is shaded, one ray from every pixel to each lamp and to the sun (`q_first`). Where all pixels of a face within
-// 7 x 7 say the same (x: seen, y: blocked, both: too faint to count), `quick_shade` sends no more; else its four. A shadow one pixel wide is met by the ray of the pixel it lies on.
-uint2 q_sure(uint2 gid, constant Frame& F, device const uint4* pre, thread uint2& own) {
-    uint4 me = pre[gid.y * F.width + gid.x]; own = me.zw; uint a = 0xffffffffu, b = 0xffffffffu, n = 0u;
-    if (me.x == 0xffffffffu) { own = 0u; return uint2(0u); }
-#ifndef T_WIN
-#define T_WIN 4
-#define T_MIN 20u
-#endif
-    for (int y = max(int(gid.y) - T_WIN, 0); y <= min(int(gid.y) + T_WIN, int(F.height) - 1); ++y) for (int x = max(int(gid.x) - T_WIN, 0), e = x + ((x ^ y) & 1); e <= min(int(gid.x) + T_WIN, int(F.width) - 1); e += 2) {
-        uint4 t = pre[uint(y) * F.width + uint(e)]; if (t.x != me.x || t.y != me.y >> 1 << 1) continue;
-        a &= t.z; b &= t.w; n++;
+
+inline uint append_to_list(device atomic_uint* list_sizes, uint list_index) {
+    uint entry_index = atomic_fetch_add_explicit(&list_sizes[list_index * 4u + 3u], 1u, memory_order_relaxed);
+    // (the full list: 16 threads per pixel, the layers': two)
+    if (entry_index % (list_index == 0u ? 2u : list_index == 3u ? 16u : list_index == 4u ? 1u : 32u) == 0u)
+        atomic_fetch_add_explicit(&list_sizes[list_index * 4u], 1u, memory_order_relaxed);
+    return entry_index;
+}
+
+// (--lean) Before anything is shaded, every second pixel sends one ray to each lamp and to the sun (`first_ray_of`).
+// Where all pixels of a face within a small square say the same (x: seen, y: blocked, both: too faint to count),
+// `quick_shade` sends no more; else its four. A shadow one pixel wide is met by the ray of the pixel that it lies on.
+uint2 sure_lamps(uint2 pixel, constant FrameRecord& frame, device const uint4* first_rays, thread uint2& own_bits) {
+    uint4 own_rays = first_rays[pixel.y * frame.width + pixel.x];
+    own_bits = own_rays.zw;
+    uint all_lit = 0xffffffffu, all_dark = 0xffffffffu, ray_count = 0u;
+    if (own_rays.x == 0xffffffffu) {
+        own_bits = 0u;
+        return uint2(0u);
     }
-    return n >= T_MIN ? uint2(a, b) : uint2(0u);
+#ifndef SURE_WINDOW_REACH
+#define SURE_WINDOW_REACH 4
+#define SURE_LEAST_PIXELS 20u
+#endif
+    for (int y = max(int(pixel.y) - SURE_WINDOW_REACH, 0); y <= min(int(pixel.y) + SURE_WINDOW_REACH,
+        int(frame.height) - 1); ++y)
+        for (int x = max(int(pixel.x) - SURE_WINDOW_REACH, 0), column = x + ((x ^ y) & 1);
+             column <= min(int(pixel.x) + SURE_WINDOW_REACH, int(frame.width) - 1); column += 2) {
+            uint4 other_rays = first_rays[uint(y) * frame.width + uint(column)];
+            if (other_rays.x != own_rays.x || other_rays.y != own_rays.y >> 1 << 1) continue;
+            all_lit &= other_rays.z;
+            all_dark &= other_rays.w;
+            ray_count++;
+        }
+    return ray_count >= SURE_LEAST_PIXELS ? uint2(all_lit, all_dark) : uint2(0u);
 }
-kernel void quick_shade(uint2 gid [[thread_position_in_grid]], SCENE_ARGS, device uchar4* out8 [[buffer(15)]], device const uint4* pre [[buffer(16)]], device float4* accum [[buffer(24)]],
-        device QPix* qp [[buffer(17)]], device uint4* qs [[buffer(18)]], device uint* qi [[buffer(19)]], device atomic_uint* args [[buffer(27)]],
-        constant QuickP& Q [[buffer(29)]]) {
-    if (gid.x >= F.width || gid.y >= F.height) return;
-    device uint2* ql = (device uint2*)accum;       // (the lists are bound there)
-    uint pi = gid.y * F.width + gid.x;
-    SCENE;
-    uint inst0 = 0xffffffffu; QPix q; uint4 st; uint skip = 0u;
-    if (TWEEN) { uint m = qs[pi].x; skip = m & 1u ? 0u : Q_SKIP; if (!(m & 2u)) { qs[pi] = uint4(Q_SKIP, 0u, 0u, 0u); qi[pi] = 0xffffffffu; return; } }
-    q.ids = 0xffffffffu; q.rays = 0u; q.sun = 0u;
-    uint kind = q_uniform(S, F, SP, vis, gid, inst0);
-    if (kind == 3u) {
-        q.a = 0.0f; q.b = 0.0f;
-        for (uint si = 0; si < F.nsamples; ++si) q.a.rgb += sky_cam(S, sky, q_ray(F, SP[si], gid));
-        q.a.rgb /= float(F.nsamples); st = uint4(Q_VALID | Q_EVEN | Q_DONE, 0u, 0u, 0u);
-    } else if (kind == 2u) {
-        qs[pi] = uint4(skip, 0u, 0u, 0u); qi[pi] = inst0;
-        ql[3u * F.width * F.height + q_append(args, 3u)] = uint2(pi, 0u);
+
+kernel void quick_shade(
+    uint2 pixel [[thread_position_in_grid]], SCENE_ARGUMENTS, device uchar4* picture [[buffer(15)]],
+    device const uint4* first_rays [[buffer(16)]], device float4* light_sums [[buffer(24)]],
+    device QuickPixel* quick_pixels [[buffer(17)]], device uint4* pixel_states [[buffer(18)]],
+    device uint* first_objects [[buffer(19)]], device atomic_uint* list_sizes [[buffer(27)]],
+    constant QuickSamples& quick_samples [[buffer(29)]]
+) {
+    if (pixel.x >= frame.width || pixel.y >= frame.height) return;
+    device uint2* pixel_lists = (device uint2*)light_sums; // (the lists are bound there)
+    uint pixel_index = pixel.y * frame.width + pixel.x;
+    MAKE_SCENE;
+    uint object_index = 0xffffffffu;
+    QuickPixel quick_pixel;
+    uint4 state;
+    uint only_read = 0u;
+    if (IS_TWEEN) {
+        uint change_mark_bits = pixel_states[pixel_index].x;
+        only_read = change_mark_bits & 1u ? 0u : PIXEL_ONLY_READ;
+        if (!(change_mark_bits & 2u)) {
+            pixel_states[pixel_index] = uint4(PIXEL_ONLY_READ, 0u, 0u, 0u);
+            first_objects[pixel_index] = 0xffffffffu;
+            return;
+        }
+    }
+    quick_pixel.lamp_indices = 0xffffffffu;
+    quick_pixel.rays = 0u;
+    quick_pixel.sun_count = 0u;
+    uint pixel_kind = kind_of_pixel(scene, frame, camera_samples, raster, pixel, object_index);
+    if (pixel_kind == 3u) {
+        quick_pixel.rest = 0.0f;
+        quick_pixel.sunlight = 0.0f;
+        for (uint sample_index = 0; sample_index < frame.sample_count; ++sample_index)
+            quick_pixel.rest.rgb += sky_of_camera(scene, sky, camera_ray(frame, camera_samples[sample_index], pixel));
+        quick_pixel.rest.rgb /= float(frame.sample_count);
+        state = uint4(PIXEL_SHADED | PIXEL_EVEN | PIXEL_SKY, 0u, 0u, 0u);
+    } else if (pixel_kind == 2u) {
+        pixel_states[pixel_index] = uint4(only_read, 0u, 0u, 0u);
+        first_objects[pixel_index] = object_index;
+        pixel_lists[3u * frame.width * frame.height + append_to_list(list_sizes, 3u)] = uint2(pixel_index, 0u);
         return;
     }
-    uint2 sure = 0u, own = 0u; if ((lean(F) & 32u) && kind == 1u) sure = q_sure(gid, F, pre, own);
-    if (kind == 3u) {} else if (kind == 0u || !q_shade(gid, as, S, F, SP, Q, lights, sky, skyl, lut, vis, inst0, 0u, q, st, sure, own)) { qs[pi] = uint4(skip, 0u, 0u, 0u); return; }
-    st.x |= skip; qp[pi] = q; qs[pi] = st; qi[pi] = inst0;
+    uint2 sure_lamp_bits = 0u, own_bits = 0u;
+    if ((lean_bits_of(frame) & 32u) && pixel_kind == 1u) sure_lamp_bits =
+        sure_lamps(pixel, frame, first_rays, own_bits);
+    if (pixel_kind == 3u) {
+    } else if (pixel_kind == 0u ||
+               !shade_four_samples(
+                   pixel, structure, scene, frame, camera_samples, quick_samples, lamps, sky, sky_for_light,
+                   color_table, raster, object_index, 0u, quick_pixel, state, sure_lamp_bits, own_bits
+               )) {
+        pixel_states[pixel_index] = uint4(only_read, 0u, 0u, 0u);
+        return;
+    }
+    state.x |= only_read;
+    quick_pixels[pixel_index] = quick_pixel;
+    pixel_states[pixel_index] = state;
+    first_objects[pixel_index] = object_index;
 }
 #endif

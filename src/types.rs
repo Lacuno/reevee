@@ -1,32 +1,47 @@
-//! The records and flags the kernels share with the frame loop (the shaders have the same ones), and what the shaders may take as fixed for a run.
-use crate::gpu::{self, Buf, Gpu};
-use crate::render::Opts;
+//! The records, flags and sizes that the kernels share with this program. The shaders have the same ones
+//! (shaders/10_records.metal, 11_flags_scene.metal), field by field and in the same order: a field added on one side
+//! only gives garbage without an error.
+use crate::gpu;
 
+/// Where a mesh lies in the buffers that all meshes share, and how the light's points lie on it.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct GMesh {
-    pub(crate) vtx_off: u32,
-    pub(crate) idx_off: u32,
-    pub(crate) tri_off: u32,
-    pub(crate) tri_count: u32,
-    pub(crate) vtx_count: u32,
-    pub(crate) cache_vertex_mode: u32,
-    pub(crate) cache_two_sided: u32,
-    pub(crate) cache_half: u32,
+pub(crate) struct MeshRecord {
+    pub(crate) first_vertex: u32,
+    pub(crate) first_index: u32,
+    pub(crate) first_triangle: u32,
+    pub(crate) triangle_count: u32,
+    pub(crate) vertex_count: u32,
+    /// the light's points are its vertices; otherwise they lie in a grid on each triangle
+    pub(crate) has_points_at_vertices: u32,
+    /// it has points on both sides
+    pub(crate) is_two_sided: u32,
+    /// with two sides: so many points further on are those of the back
+    pub(crate) point_count_of_one_side: u32,
 }
+
+/// An object in the scene.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct GInst {
-    pub(crate) m: [[f32; 4]; 3],
-    pub(crate) n: [[f32; 4]; 3],
-    pub(crate) mesh: u32,
-    pub(crate) mat_off: u32,
-    pub(crate) mat_count: u32,
-    pub(crate) cache_base: u32,
+pub(crate) struct InstanceRecord {
+    /// three rows
+    pub(crate) to_world: [[f32; 4]; 3],
+    pub(crate) normals_to_world: [[f32; 4]; 3],
+    pub(crate) mesh_index: u32,
+    /// its place in the list of material numbers
+    pub(crate) first_material: u32,
+    /// the low 29 bits: how many. Bit 31: its hits need the alpha test; bit 30: and the check for coincident faces; bit
+    /// 29: it is flat glass
+    pub(crate) material_count_and_hit_bits: u32,
+    /// of the light's points
+    pub(crate) first_point: u32,
 }
+
+/// With MF_GRAPH the surface comes from the material's graph; the record then holds only the last block and the flags.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct GMat {
+pub(crate) struct MaterialRecord {
+    /// with MF_ABSORB: what a metre of the glass takes away (Beer's law), 1/m
     pub(crate) base_color: [f32; 4],
     pub(crate) emission: [f32; 4],
     pub(crate) metallic: f32,
@@ -34,246 +49,222 @@ pub(crate) struct GMat {
     pub(crate) ior: f32,
     pub(crate) transmission: f32,
     pub(crate) specular: f32,
-    pub(crate) slot_rho: i32, // linear cache slot of the reflectance (animated materials), -1 none
-    pub(crate) slot_em: i32,  // linear cache slot of the emission, -1 none
-    pub(crate) pad_s2: f32,
+    /// the slot of stored light that its changing reflectance scales, -1: none
+    pub(crate) reflectance_slot: i32,
+    pub(crate) emission_slot: i32,
+    pub(crate) unused: f32,
     pub(crate) alpha: f32,
     pub(crate) normal_strength: f32,
-    pub(crate) sh_alpha: f32,
-    pub(crate) bsdf: f32,
-    pub(crate) tex_base: i32,
-    pub(crate) tex_metal: i32,
-    pub(crate) tex_rough: i32,
-    pub(crate) tex_normal: i32,
-    pub(crate) tex_alpha: i32,
-    pub(crate) tex_emission: i32,
+    pub(crate) shadow_alpha: f32,
+    /// of the closure, in a mix with a transparent one
+    pub(crate) surface_weight: f32,
+    /// numbers of textures, -1: none
+    pub(crate) base_color_texture: i32,
+    pub(crate) metallic_texture: i32,
+    pub(crate) roughness_texture: i32,
+    pub(crate) normal_texture: i32,
+    pub(crate) alpha_texture: i32,
+    pub(crate) emission_texture: i32,
+    /// 0 opaque, 1 clip, 2 blend, 3 hashed
     pub(crate) alpha_mode: i32,
+    /// MF_*
     pub(crate) flags: i32,
-    pub(crate) zfunc: u32,
-    pub(crate) zpar: u32,
-    pub(crate) zlobe: u32,
-    pub(crate) zpad: u32,
-    pub(crate) zattr: [i32; 4],
+    pub(crate) graph_function: u32,
+    pub(crate) first_parameter: u32,
+    /// the closure that light falls on: 0 principled, 1 diffuse, 2 glossy
+    pub(crate) graph_lobe: u32,
+    pub(crate) also_unused: u32,
+    /// the columns of the attribute table that the graph reads, -1: none
+    pub(crate) graph_attributes: [i32; 4],
 }
-/// The touch kernel's own values: the changes' box, the ray counts of its two sets, and what kinds of change there are.
+
+/// For the kernel that looks which points a change touches.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct TouchP {
-    pub(crate) lo: [f32; 4],
-    pub(crate) hi: [f32; 4],
-    pub(crate) k0: u32,
-    pub(crate) k1: u32,
-    pub(crate) any_tr: u32,
-    pub(crate) any_mat: u32,
+pub(crate) struct ChangeTestParameters {
+    /// the box around all changes; w: how far along a bounce ray it is looked for, in metres
+    pub(crate) box_low_and_ray_reach: [f32; 4],
+    /// w: the least share of its rays that must meet a change
+    pub(crate) box_high_and_least_ray_share: [f32; 4],
+    pub(crate) rays_of_first_set: u32,
+    pub(crate) rays_of_second_set: u32,
+    pub(crate) some_let_light_through: u32,
+    pub(crate) some_change_material: u32,
 }
+
+/// What all kernels know of the picture, or of the light's pass. Some fields mean another thing in a light kernel; the
+/// kernel says so.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct Frame {
+pub(crate) struct FrameRecord {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) nsamples: u32,
+    pub(crate) sample_count: u32,
+    /// F_*
     pub(crate) flags: u32,
-    pub(crate) sun_irr: [f32; 4],
-    pub(crate) sun_dir: [f32; 4],
-    pub(crate) ambient: [f32; 4],
-    pub(crate) haze: [f32; 4],
-    pub(crate) shaper: [f32; 4],
-    pub(crate) box_lo: [f32; 4], // (cache_pass: the box of the changed triangles)
-    pub(crate) box_hi: [f32; 4],
-    pub(crate) haze_dist: f32,
+    pub(crate) sun_irradiance: [f32; 4],
+    pub(crate) sun_direction: [f32; 4],
+    pub(crate) ambient_light: [f32; 4],
+    pub(crate) haze_color: [f32; 4],
+    pub(crate) color_shaper: [f32; 4],
+    /// light passes: the box of the changed triangles
+    pub(crate) changed_box_low: [f32; 4],
+    pub(crate) changed_box_high: [f32; 4],
+    pub(crate) haze_distance: f32,
     pub(crate) sky_strength: f32,
+    /// the angle that a pixel sees, in radians
     pub(crate) pixel_angle: f32,
-    pub(crate) lut_n: f32,
-    pub(crate) sun_tan: f32,
+    pub(crate) color_table_size: f32,
+    /// the tangent of half the angle under which the sun's disc is seen
+    pub(crate) sun_radius_tangent: f32,
     pub(crate) clip_start: f32,
-    pub(crate) spec_rough_trace: f32,
-    pub(crate) near_max: f32,
-    pub(crate) ntex: u32,
-    pub(crate) npoints: u32,
-    pub(crate) nrays: u32,
-    pub(crate) pass: u32,
-    pub(crate) nlights: u32,
-    pub(crate) nslots: u32,
-    pub(crate) sample0: u32,
-    pub(crate) pad3: u32,
-    pub(crate) acols: u32,
-    pub(crate) tie_cells: u32, // where in the material slots' buffer (in words) the cells of tie.rs begin, and their bits
-    pub(crate) tie_bits: u32,
-    pub(crate) pad6: u32,
-    pub(crate) pad: [u32; 3],
-    pub(crate) lean: u32, // the LEAN_ bits (shaders, `lean`)
-    pub(crate) coarse: u32,
-    pub(crate) last: u32,
-    pub(crate) split: u32,
-    pub(crate) hot: u32, // (light passes: where the places on small bright surfaces begin in the lamps' buffer << 16 | how many)
-    pub(crate) rays: gpu::Rays, // (filled in by gpu.rs, for the shaders' intersection functions)
+    /// a surface up to this rough shows a traced mirror image
+    pub(crate) roughest_mirror: f32,
+    pub(crate) nearness_limit: f32,
+    pub(crate) texture_count: u32,
+    pub(crate) point_count: u32,
+    /// of each point; a picture: which map a test shows
+    pub(crate) ray_count: u32,
+    pub(crate) light_pass_index: u32,
+    pub(crate) lamp_count: u32,
+    pub(crate) lamp_slot_count: u32,
+    pub(crate) first_sample: u32,
+    /// a picture: how much four samples may differ, in 1/16 levels; a light pass: 1 when it goes over a list of points
+    pub(crate) tolerance_or_is_listed: u32,
+    pub(crate) attribute_count: u32,
+    /// where the cells of coincident_faces.rs begin in the buffer of material slots, in words, and their bits
+    pub(crate) coincident_cells_start: u32,
+    pub(crate) coincident_bits_start: u32,
+    /// a picture: TWEEN_*, what --tween does with it; a light pass: --later-rays, how many times more rays a seen point
+    /// gets in the later bounces (0: the shader chooses)
+    pub(crate) tween_mode_or_later_rays: u32,
+    pub(crate) unused: [u32; 3],
+    /// the LEAN_ bits (shaders, `lean`)
+    pub(crate) lean_bits: u32,
+    /// how many rays the points get that no camera sees: a byte for each pass, `ray_count` shifted right by it
+    pub(crate) ray_halvings_of_unseen: u32,
+    pub(crate) last_pass: u32,
+    /// the lowest byte: threads for each point; bit 8: add up what they found; from bit 16 on: rays to glowing places
+    pub(crate) point_splitting: u32,
+    /// where the places on small bright surfaces begin in the lamps' buffer << 16 | how many
+    pub(crate) bright_place_start_and_count: u32,
+    /// filled in by gpu/encode.rs, for the shaders' intersection functions
+    pub(crate) intersection_arguments: gpu::IntersectionArguments,
 }
+
+/// For `FrameRecord::tween_mode_or_later_rays`. Not set (0): drawn as if there were no --tween.
+/// The picture is taken from two others where it can be.
+pub(crate) const TWEEN_IS_BLENDED: u32 = 1;
+/// The picture is drawn, and what lies behind a pane and what it mirrors is kept apart, for the pictures between.
+pub(crate) const TWEEN_KEEPS_LAYERS: u32 = 2;
+
+/// One of a pixel's samples: its own moment, its own place in the lens, in the sun and in the lamps.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct SampleP {
-    pub(crate) cam_pos: [f32; 4],
-    pub(crate) cam_fwd: [f32; 4],
-    pub(crate) cam_x: [f32; 4],
-    pub(crate) cam_y: [f32; 4],
-    pub(crate) jit: [f32; 4],
-    pub(crate) sun: [f32; 4],
-    pub(crate) lsmp: [f32; 4],  // the sample's point on area / sphere lights
-    pub(crate) lens: [f32; 4],  // world offset on the aperture, w = focus distance (0: pinhole)
-    pub(crate) cam_z: [f32; 4], // the camera's view direction
-    pub(crate) sunt: [f32; 4],  // the penumbra test's sun direction
-    pub(crate) sun4: [[f32; 4]; 4], // the penumbra estimate's (4 x nsamples in all)
-    pub(crate) sun16: [[f32; 4]; 16], // a wide penumbra's: 64 for each 4 x 4 block of pixels, others in each of four blocks
+pub(crate) struct CameraSample {
+    pub(crate) eye: [f32; 4],
+    /// to the picture's middle, one metre along the view direction; a shifted lens moves it to the side
+    pub(crate) to_picture_middle: [f32; 4],
+    /// the picture's two sides in the plane one metre away
+    pub(crate) picture_width_vector: [f32; 4],
+    pub(crate) picture_height_vector: [f32; 4],
+    /// x, y: where in the pixel it looks, in pixels from the middle; z: its number in the lamps' pattern; w: the first of
+    /// the two numbers for a place on a rough mirror's lobe (both in 0..1)
+    pub(crate) pixel_offset_lamp_and_lobe_numbers: [f32; 4],
+    /// to its own point of the sun; w: the second number for a place on the lobe
+    pub(crate) sun_direction_and_lobe_number: [f32; 4],
+    /// x, y: on areas and spheres that give light; z: its moment, -1..1 within the shutter's time
+    pub(crate) lamp_place_and_shutter_time: [f32; 4],
+    /// in the lens, in world space; w: the distance in focus (0: a pinhole)
+    pub(crate) lens_offset_and_focus_distance: [f32; 4],
+    pub(crate) view_direction: [f32; 4],
+    /// on the sun's rim, to test for a half shadow
+    pub(crate) rim_direction: [f32; 4],
+    /// in the sun, to measure a half shadow: those of 16 samples are 64
+    pub(crate) penumbra_directions: [[f32; 4]; 4],
+    /// for a wide half shadow: 64 for each 4 x 4 block of pixels, others in each of four blocks
+    pub(crate) wide_penumbra_directions: [[f32; 4]; 16],
 }
-/// A light for the kernels (see GLight in the shaders).
+
+/// A lamp. The last word of each name is the fourth number.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default, PartialEq)]
-pub(crate) struct GLight {
-    pub(crate) c: [f32; 4],
-    pub(crate) u: [f32; 4],
-    pub(crate) v: [f32; 4],
-    pub(crate) nl: [f32; 4],
-    pub(crate) rad: [f32; 4],
-    pub(crate) p: [f32; 4],
+pub(crate) struct LampRecord {
+    /// the kind: 0 rectangle, 1 disk, 2 point, 3 spot
+    pub(crate) center_and_kind: [f32; 4],
+    /// half a side of an area; a stretched spot: the cone's ellipse. 1: it throws shadows
+    pub(crate) side_u_and_shadow: [f32; 4],
+    /// the other half side; the radius of a point or spot, in metres
+    pub(crate) side_v_and_radius: [f32; 4],
+    /// where it shines to. Spot: the cosine of half the cone; -3: an area that mirrors show; otherwise -2
+    pub(crate) direction_and_cone: [f32; 4],
+    /// radiance of an area, intensity of a point or spot; the width of a spot's soft edge, in cosines
+    pub(crate) radiance_and_blend: [f32; 4],
+    /// the slot of its stored light (-1: none, -2: it has no stored light), its area in m2, nothing, the distance where
+    /// it ends (0: never)
+    pub(crate) slot_area_and_cutoff: [f32; 4],
 }
-/// Room for so many places on small bright surfaces behind the lamps (the shaders' HOT_MAX).
-pub(crate) const HOT_MAX: usize = 4096;
-/// ... and so many are used.
-pub(crate) const HOT_N: usize = 1024;
-/// How many of them a seen point sends a ray to where glowing things light the scene.
-pub(crate) const GLOW_RAYS: usize = 128;
-/// Room for so many cells in the table of their densities.
-pub(crate) const HOT_TABLE: usize = 1 << 20;
-pub(crate) const ROUNDS: [u32; 3] = [0, 1, 2];
-/// shaders/21_lists_layers.metal, `Later`: the bytes of a mirror image (LMir), a surface (LSurf), a use of an image (LUse), a ray (LRay) and a sample's list heads.
-pub(crate) const LATER_BYTES: [usize; 5] = [40, 80, 24, 16, 8];
-/// Memory with room for so many of each.
-pub(crate) fn later_room(gpu: &Gpu, room: [u32; 5]) -> (Buf, Buf, [u32; 5]) {
-    let bytes = room.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>() + room[0] as usize * 24; // (24: LSun)
-    (gpu.buffer(512), gpu.private_buffer(bytes), room)
-}
-/// What the first pictures of a run needed of these lists. Before them nobody knows, so the first room is large (a test shot used 110 of its 606 bytes a pixel).
-#[derive(Default)]
-pub(crate) struct LaterSeen {
-    most: [u32; 5],
-    lamp_rays: u32,
-    pictures: u32,
-}
-impl LaterSeen {
-    /// Counts a finished picture; after the first and the second one a smaller room, where that saves a quarter or more (after the first too, for three times its need: a shot whose
-    /// light is mixed stores two anchors before its second picture, and a test shot needed the most memory just then). `lamp_rays`: these lie in the same memory, behind 32 bytes a pixel.
-    pub(crate) fn fit(&mut self, need: [u32; 5], lamp_rays: u32, room: [u32; 5], pixels: u32) -> Option<[u32; 5]> {
-        self.most = std::array::from_fn(|i| self.most[i].max(need[i]));
-        self.lamp_rays = self.lamp_rays.max(lamp_rays);
-        self.pictures += 1;
-        // (REEVEE_LATER_FIT: how many times the need; 0: never smaller. Under 1 the next picture has too little: a test of the drawing again)
-        let times = std::env::var("REEVEE_LATER_FIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
-        if self.pictures > 2 || times <= 0.0 {
-            return None;
-        }
-        let times = if self.pictures == 1 { 1.5 * times } else { times };
-        let bytes = |r: &[u32; 5]| r.iter().zip(LATER_BYTES).map(|(&n, b)| n as usize * b).sum::<usize>();
-        let mut less: [u32; 5] = std::array::from_fn(|i| ((self.most[i] as f64 * times) as u32).max(pixels / 4).min(room[i])); // (a quarter: a test shot went from hardly any mirror images to 0.08 a pixel)
-        let lamps = pixels as usize * 32 + (self.lamp_rays as f64 * times) as usize * 16;
-        less[3] += (lamps.saturating_sub(bytes(&less)) as u32).div_ceil(LATER_BYTES[3] as u32);
-        (bytes(&less) < bytes(&room) / 4 * 3).then_some(less)
-    }
-}
-/// What the shaders may take as given for the whole run (shaders, `fl` and `lean`): the bits `mask` of a frame's flags have the value `val`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Fixed {
-    pub(crate) part: u32,
-    pub(crate) mask: u32,
-    pub(crate) val: u32,
-    pub(crate) lean: Option<u32>,
-    pub(crate) rects: bool,
-    /// some surface can be a rough mirror (`mirrors.rs`), or a test leaves it open
-    pub(crate) mirrors: bool,
-}
-impl Fixed {
-    pub(crate) fn defines(&self) -> String {
-        let mut s = format!("#define ZN_PART {}\n#define ZN_FL_MASK {}u\n#define ZN_FL_VAL {}u\n", self.part, self.mask, self.val);
-        if let Some(l) = self.lean {
-            s += &format!("#define ZN_LEAN {l}u\n");
-        }
-        if self.rects {
-            s += "#define ZN_RECTS 1\n";
-        }
-        if !self.mirrors {
-            s += "#define ZN_NO_MORE 1\n";
-        }
-        s
-    }
-    /// A frame whose flags are not what its kernels were compiled for would be drawn wrong without a word.
-    pub(crate) fn check(&self, flags: u32) -> Result<(), String> {
-        if flags & self.mask != self.val { Err(format!("flags {flags:#x}, but the shaders were compiled for {:#x} in {:#x}", self.val, self.mask)) } else { Ok(()) }
-    }
-}
-/// Only suns and rectangles for lamps.
-pub(crate) fn only_rects(j: &crate::scene::SceneJson) -> bool {
-    j.lights.iter().all(|l| l.kind.eq_ignore_ascii_case("SUN") || l.kind.eq_ignore_ascii_case("AREA") && !matches!(l.shape.as_deref().unwrap_or("").to_ascii_uppercase().as_str(), "DISK" | "ELLIPSE"))
-}
-/// The pictures' kernels' and the light's (test switches leave everything open).
-pub(crate) fn fixed_flags(j: &crate::scene::SceneJson, o: &Opts, has_sky: bool, mirrors: bool) -> [Fixed; 2] {
-    let rects = only_rects(j);
-    if !o.debug.is_empty() || !o.ablate.is_empty() || o.show_cache || o.shade_all || o.no_cache || std::env::var("REEVEE_OPEN").is_ok() {
-        return [1, 2].map(|part| Fixed { part, mirrors: true, ..Default::default() });
-    }
-    const TESTS: u32 = F_SHOW_CACHE | F_DBG_PRIMARY | F_DBG_NOSHADOW | F_DBG_NOREFL | F_DBG_ID | F_DBG_TRAVERSAL | F_ACCUM | F_RESOLVE | F_CACHE_SUNRAY | F_NO_TIEBREAK | F_SUN16 | F_SUNREF | F_LAMPS_ALL | F_TIE_ALL;
-    let sun = j.lights.iter().any(|l| l.kind.eq_ignore_ascii_case("SUN"));
-    let glossy = has_sky && (j.world.ambient.is_none() || j.world.sky_rays.as_deref().is_some_and(|r| r.contains("glossy")));
-    let bit = |on: bool, b: u32| if on { b } else { 0 };
-    let world = bit(sun, F_SUN) | bit(j.world.ambient.is_some(), F_AMBIENT) | bit(j.world.haze.is_some(), F_HAZE) | bit(has_sky, F_SKY) | bit(glossy, F_GLOSSY_SKY);
-    let mask = TESTS | F_SUN | F_AMBIENT | F_HAZE | F_SKY | F_GLOSSY_SKY | F_ONCE | F_SH_ONEWALK;
-    let lean = Some(if o.lean { 63 } else { 0 });
-    [Fixed { part: 1, mask, val: world | F_ONCE | F_SH_ONEWALK, lean, rects, mirrors }, Fixed { part: 2, mask, val: world, lean: None, rects, mirrors: true }]
-}
-/// The four samples of the quick pass (their numbers), their points on a glossy lobe, and the 16 points of the sun's rim in order.
+
+/// Which four of the samples the quick pass shades.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable, Default)]
-pub(crate) struct QuickP {
-    pub(crate) si: [u32; 4],
-    pub(crate) u: [[f32; 4]; 4],
-    pub(crate) rim: [[f32; 4]; 16],
+pub(crate) struct QuickSamples {
+    pub(crate) sample_indices: [u32; 4],
+    /// their places on a glossy lobe
+    pub(crate) lobe_points: [[f32; 4]; 4],
+    /// the 16 directions of the sun's rim, in order
+    pub(crate) rim_points: [[f32; 4]; 16],
 }
-pub(crate) const MAX_SLOTS: usize = 12;
-/// The pixel filter's window = FILTER_SCALE x Blender's filter_size (measured against EEVEE's finals:
-/// one frame 1.565 px, Reevee at 2.8 px 1.571; another 1.503 and 1.506; 3.0 px was 3 % soft)
-pub(crate) const FILTER_SCALE: f32 = 1.87;
 
+/// So many lamps and materials that only get brighter and darker keep their light apart.
+pub(crate) const LAMP_SLOT_LIMIT: usize = 12;
+/// Room for so many places on small bright surfaces behind the lamps, and so many are used.
+pub(crate) const BRIGHT_PLACE_CAPACITY: usize = 4096;
+pub(crate) const MOST_USED_BRIGHT_PLACES: usize = 1024;
+/// Room for so many cells in the table of their densities.
+pub(crate) const DENSITY_TABLE_CAPACITY: usize = 1 << 20;
+/// To so many of the places a seen point sends a ray where glowing things light the scene.
+pub(crate) const RAYS_TO_EMITTERS: usize = 128;
+/// The width of the pixel filter's window in Blender's filter_size, measured against finals of EEVEE: an edge was 1.565
+/// pixels wide there and 1.571 here.
+pub(crate) const FILTER_WINDOW_SCALE: f32 = 1.87;
+
+// A run's flags: what the scene has
 pub(crate) const F_HAZE: u32 = 1;
 pub(crate) const F_AMBIENT: u32 = 2;
 pub(crate) const F_SKY: u32 = 4;
-pub(crate) const F_LUT: u32 = 8;
-pub(crate) const F_EXR: u32 = 16;
-pub(crate) const F_CACHE: u32 = 32;
-pub(crate) const F_SUN: u32 = 64;
-pub(crate) const F_SHOW_CACHE: u32 = 128;
-// (what each one does: shaders/11_flags_scene.metal)
-pub(crate) const F_DBG_PRIMARY: u32 = 256;
-pub(crate) const F_DBG_NOSHADOW: u32 = 512;
-pub(crate) const F_DBG_NOREFL: u32 = 1024;
 pub(crate) const F_GLOSSY_SKY: u32 = 2048;
-pub(crate) const F_DBG_ID: u32 = 8192;
-pub(crate) const F_DBG_TRAVERSAL: u32 = 16384;
-pub(crate) const F_ACCUM: u32 = 32768;
-pub(crate) const F_RESOLVE: u32 = 65536;
-pub(crate) const F_SH_ONEWALK: u32 = 262144;
-pub(crate) const F_CACHE_SUNRAY: u32 = 524288;
+pub(crate) const F_SUN: u32 = 64;
+pub(crate) const F_COLOR_TABLE: u32 = 8;
+// ... how the kernels go about it
+pub(crate) const F_EXR: u32 = 16; // the linear picture is written too
+pub(crate) const F_STORED_LIGHT: u32 = 32;
+pub(crate) const F_HITS_FROM_RASTER: u32 = 131072;
+pub(crate) const F_SHADE_ONCE: u32 = 4194304; // only what differs is shaded in full
+pub(crate) const F_ONE_SHADOW_WALK: u32 = 262144; // a shadow ray asks for panes in the same walk
+pub(crate) const F_LIGHT_IS_CELL_MEAN: u32 = 67108864; // a big cell's light is its mean, not that at its middle
+// ... and tests (what each one does: shaders/11_flags_scene.metal)
+pub(crate) const F_SHOW_STORED_LIGHT: u32 = 128;
+pub(crate) const F_ONLY_FIRST_HITS: u32 = 256;
+pub(crate) const F_NO_SUN_SHADOWS: u32 = 512;
+pub(crate) const F_NO_REFLECTIONS: u32 = 1024;
+pub(crate) const F_SHOW_IDS: u32 = 8192;
+pub(crate) const F_ONLY_TRAVERSAL: u32 = 16384;
+pub(crate) const F_TRACE_SUN_AT_BOUNCES: u32 = 524288;
 pub(crate) const F_NO_TIEBREAK: u32 = 1048576;
-pub(crate) const F_SUN16: u32 = 2097152;
-pub(crate) const F_ONCE: u32 = 4194304;
-pub(crate) const F_SUNREF: u32 = 8388608;
-pub(crate) const F_LAMPS_ALL: u32 = 16777216;
-pub(crate) const F_TIE_ALL: u32 = 33554432;
-pub(crate) const F_CELL_MEAN: u32 = 67108864;
-pub(crate) const F_VIS: u32 = 131072;
-pub(crate) const MF_CULL: i32 = 1;
+pub(crate) const F_SIXTEEN_SUNS: u32 = 2097152;
+pub(crate) const F_ALL_SUNS: u32 = 8388608;
+pub(crate) const F_ASK_ALL_LAMPS: u32 = 16777216;
+pub(crate) const F_ALWAYS_CHECK_COINCIDENCE: u32 = 33554432;
+
+// A material's flags
+pub(crate) const MF_CULLS_BACK: i32 = 1;
 pub(crate) const MF_ALPHA: i32 = 2;
-pub(crate) const MF_ALPHA_FROM_A: i32 = 4;
+pub(crate) const MF_ALPHA_FROM_BASE_COLOR: i32 = 4;
 pub(crate) const MF_HAZE: i32 = 8;
-pub(crate) const MF_SH_ALPHA: i32 = 16;
-pub(crate) const MF_GRAPH: i32 = 32;
-pub(crate) const MF_CLEAR: i32 = 64;
-pub(crate) const MF_TINTED: i32 = 128;
-pub(crate) const MF_NO_MIRROR: i32 = 256;
-pub(crate) const MF_ABSORB: i32 = 512;
+pub(crate) const MF_SHADOW_ALPHA: i32 = 16;
+pub(crate) const MF_GRAPH: i32 = 32; // the surface comes from the material's graph
+pub(crate) const MF_LETS_VIEW_THROUGH: i32 = 64; // a graph's surface that may let the view through, like glass
+pub(crate) const MF_TINTED: i32 = 128; // a Glass node: its colour is on the mirror image too
+pub(crate) const MF_NO_MIRROR: i32 = 256; // a Refraction node
+pub(crate) const MF_ABSORB: i32 = 512; // see `base_color`

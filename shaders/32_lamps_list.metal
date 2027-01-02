@@ -1,91 +1,221 @@
-// Shadow edges of lamps and of the sun on even surfaces, with the rays in a list: `lamps_ask` writes down the rays a pixel still misses, `lamps_trace` sends them, `lamps_sum` adds up and writes
-// the pixel, or asks for a second round where the sun's edge is soft. In: the pixels `quick_decide` (22) put on its lamp list.
+// Shadow edges of lamps and of the sun on even surfaces, with the rays in a list: `lamps_ask` writes down the rays that
+// a pixel still misses, `lamps_trace` sends them, `lamps_sum` adds up and writes the pixel, or asks for a second round
+// where the sun's edge is soft. In: the pixels that `quick_decide` (22) put on its lamp list.
 
 #if ZN_PART != 2
-// `quick_lamps` with its rays in a list. A pixel of the lamps' list: what is known of it, then its rays; a penumbra of the sun narrower than 5 x 5 pixels gets
-// 16 rays to the sun and, where they differ, 64 in a second round
-struct LPix { packed_float3 c; uint pi, at, lamps, sun, pad; };       // c: the light but for the rays missing; at: the first ray; how many go to lamps (0xffffffff: written), then to the sun
-struct LPixRay { uint pi, what; half4 c; };                   // what: lamp (31: the sun), sample << 5, part of the sun << 9 (4: the 16 rays' own); c: a lamp's light, then what came through of it
-#define LAMP_RAYS(round) (56u + 4u * (round))                       // the two rounds' numbers in `ln`; the room is ln[5]. The rays lie behind the pixels' records, which `args2` counts as its list 2
-kernel void lamps_ask(uint i [[thread_position_in_grid]], constant Frame& F [[buffer(13)]], texture3d<float> lut [[texture(2)]], device uchar4* out8 [[buffer(15)]], device float4* outf [[buffer(16)]], device const QPix* qp [[buffer(17)]],
-                      device const uint4* qs [[buffer(18)]], device const uint2* ql [[buffer(19)]], device atomic_uint* ln [[buffer(20)]], device uchar* ld [[buffer(21)]], device const uint4* qv [[buffer(24)]], device const uint* args [[buffer(27)]],
-                      device uint2* ql2 [[buffer(28)]], device atomic_uint* args2 [[buffer(29)]]) {
-    if (i >= args[7]) return;
-    device LPix* px = reinterpret_cast<device LPix*>(ld); device LPixRay* rays = reinterpret_cast<device LPixRay*>(px + F.width * F.height);
-    uint2 e = ql[F.width * F.height + i]; uint pi = e.x & 0x7fffffffu; uint2 gid = uint2(pi % F.width, pi / F.width); QPix q = qp[pi];
-    uint kept = 0u, miss[Q_KEPT] = {}, nl = 0u, ns = 0u; float3 c = q.a.rgb;
-    for (uint n = 0; n < Q_KEPT; ++n) { uint li = (q.ids >> (5u * n)) & 31u; if (li != 31u) kept |= 1u << li; }
-    if (e.y & ~kept) { ql2[F.width * F.height + q_append(args2, 1u)] = e; return; }       // (it must be shaded again: `quick_lamps`)
-    for (uint n = 0; n < Q_KEPT; ++n) {
-        uint li = (q.ids >> (5u * n)) & 31u; if (li == 31u) continue;
-        float3 t = float3(q.c[n].w);
-        if ((e.y >> li) & 1u) { miss[n] = ~q_shared(gid, li, F, qv, qs, t) & 0xffffu;
-#ifdef ZN_SOFT
-            if (!soft_whole(~miss[n] & 0xffffu, t)) { miss[n] = 0xfu; t = 0.0f; }       // (four entries of four samples with four rays each)
-#endif
-            t /= 16.0f; nl += popcount(miss[n]); }
-        c += float3(q.c[n].rgb) * t;
+// A pixel of the lamps' list: what is known of it, then its rays. A half shadow of the sun narrower than 5 x 5 pixels
+// gets 16 rays to the sun and, where they differ, 64 in a second round. `light`: all but what the missing rays bring.
+// `first_ray`: where its rays begin; first `lamp_rays` of them go to lamps (0xffffffff: the pixel is written), then
+// `sun_rays` to the sun.
+struct LampListPixel {
+    packed_float3 light;
+    uint pixel_index, first_ray, lamp_ray_count, sun_ray_count, unused;
+};
+
+// `target`: the lamp (31: the sun), sample << 5, part of the sun << 9 (4: the 16 rays' own). `light`: a lamp's light,
+// then what came through of it.
+struct LampListRay {
+    uint pixel_index, target;
+    half4 light;
+};
+
+// The two rounds' numbers in `later_counts`; the room is later_counts[5]. The rays lie behind the pixels' records,
+// which `list_sizes_out` counts as its list 2.
+#define LAMP_RAY_COUNTS(round) (56u + 4u * (round))
+
+kernel void lamps_ask(
+    uint entry_index [[thread_position_in_grid]], constant FrameRecord& frame [[buffer(13)]],
+    texture3d<float> color_table [[texture(2)]], device uchar4* picture [[buffer(15)]],
+    device float4* linear_picture [[buffer(16)]], device const QuickPixel* quick_pixels [[buffer(17)]],
+    device const uint4* pixel_states [[buffer(18)]], device const uint2* pixel_lists [[buffer(19)]],
+    device atomic_uint* later_counts [[buffer(20)]], device uchar* later_memory [[buffer(21)]],
+    device const uint4* lamp_rays [[buffer(24)]], device const uint* list_sizes [[buffer(27)]],
+    device uint2* lists_out [[buffer(28)]], device atomic_uint* list_sizes_out [[buffer(29)]]
+) {
+    if (entry_index >= list_sizes[7]) return;
+    device LampListPixel* pixels = reinterpret_cast<device LampListPixel*>(later_memory);
+    device LampListRay* rays = reinterpret_cast<device LampListRay*>(pixels + frame.width * frame.height);
+    uint2 list_entry = pixel_lists[frame.width * frame.height + entry_index];
+    uint pixel_index = list_entry.x & 0x7fffffffu;
+    uint2 pixel = uint2(pixel_index % frame.width, pixel_index / frame.width);
+    QuickPixel quick_pixel = quick_pixels[pixel_index];
+    uint kept_lamp_bits = 0u, missing_ray_bits[KEPT_LAMP_COUNT] = {}, lamp_ray_count = 0u, sun_ray_count = 0u;
+    float3 light = quick_pixel.rest.rgb;
+    for (uint kept_index = 0; kept_index < KEPT_LAMP_COUNT; ++kept_index) {
+        uint lamp_index = (quick_pixel.lamp_indices >> (5u * kept_index)) & 31u;
+        if (lamp_index != 31u) kept_lamp_bits |= 1u << lamp_index;
     }
-    float T = Q_SUN(qs[pi].x) == 1u ? 1.0f : 0.0f;
-    if ((e.x & 0x80000000u) && !q_sun_wide(gid, F, qp, qs, T)) { ns = 16u; T = 0.0f; }
-    c += q.b.rgb * T;
-    if (nl + ns == 0u) { q_write(pi, c, F, lut, out8, outf); return; }
-    uint at = list_take(ln + LAMP_RAYS(0u), nl + ns, atomic_load_explicit(&ln[5], memory_order_relaxed));
-    device LPix& p = px[q_append(args2, 2u)]; p.c = c; p.pi = pi; p.at = at; p.lamps = nl; p.sun = ns;
-    if (at == 0xffffffffu) return;
-    for (uint n = 0; n < Q_KEPT; ++n) for (uint m = miss[n]; m; m &= m - 1u) { device LPixRay& r = rays[at++]; r.pi = pi; r.what = ((q.ids >> (5u * n)) & 31u) | ctz(m) << 5;
-#ifdef ZN_SOFT
-        r.c = half4(q.c[n].rgb / 4.0h, 1.0h);
-#else
-        r.c = half4(q.c[n].rgb / 16.0h, 1.0h);
+    // (it must be shaded again: `quick_lamps`)
+    if (list_entry.y & ~kept_lamp_bits) {
+        lists_out[frame.width * frame.height + append_to_list(list_sizes_out, 1u)] = list_entry;
+        return;
+    }
+    for (uint kept_index = 0; kept_index < KEPT_LAMP_COUNT; ++kept_index) {
+        uint lamp_index = (quick_pixel.lamp_indices >> (5u * kept_index)) & 31u;
+        if (lamp_index == 31u) continue;
+        float3 passed_light = float3(quick_pixel.lamps[kept_index].w);
+        if ((list_entry.y >> lamp_index) & 1u) {
+            missing_ray_bits[kept_index] = ~rays_of_neighbours(
+                pixel, lamp_index, frame, lamp_rays, pixel_states, passed_light
+            ) & 0xffffu;
+#ifdef ZN_SOFT_LAMP_COUNT
+            // (four entries of four samples with four rays each)
+            if (!is_all_or_nothing(~missing_ray_bits[kept_index] & 0xffffu, passed_light)) {
+                missing_ray_bits[kept_index] = 0xfu;
+                passed_light = 0.0f;
+            }
 #endif
-     }
-    for (uint si = 0; si < ns; ++si) { device LPixRay& r = rays[at++]; r.pi = pi; r.what = 31u | si << 5 | 4u << 9; r.c = 1.0h; }
-}
-kernel void lamps_trace(uint i [[thread_position_in_grid]], SCENE_ARGS, LATER_ARGS) {
-    uint from = round ? atomic_load_explicit(&ln[LAMP_RAYS(0u) + 3u], memory_order_relaxed) : 0u, n = atomic_load_explicit(&ln[LAMP_RAYS(round) + 3u], memory_order_relaxed);
-    if (i >= n || from + i >= atomic_load_explicit(&ln[5], memory_order_relaxed)) return;
-    SCENE;
-    device LPixRay& r = reinterpret_cast<device LPixRay*>(ld + F.width * F.height * sizeof(LPix))[from + i];
-    uint what = r.what, li = what & 31u, si = (what >> 5) & 15u, j = what >> 9; uint2 gid = uint2(r.pi % F.width, r.pi / F.width); constant SampleP& sp = SP[si];
-#ifdef ZN_SOFT
-    if (li < 31u) {
-        float3 T = 0.0f;
-        for (uint k = si; k < 16u; k += 4u) {
-            float3 d = q_ray(F, SP[k], gid), Ng; Hit h = vis_geom(S, vis.read(gid, k).xy, SP[k].cam_pos.xyz, d, Ng);
-            T += soft_rays(k, soft_from(SP[k].cam_pos.xyz + d * h.t, Ng), lights[li], as, S);
+            passed_light /= 16.0f;
+            lamp_ray_count += popcount(missing_ray_bits[kept_index]);
         }
-        r.c.rgb = half3(float3(r.c.rgb) * T * 0.25f);
+        light += float3(quick_pixel.lamps[kept_index].rgb) * passed_light;
+    }
+    float sun_share = SUN_STATE_OF(pixel_states[pixel_index].x) == 1u ? 1.0f : 0.0f;
+    if ((list_entry.x & 0x80000000u) && !wide_sun(pixel, frame, quick_pixels, pixel_states, sun_share)) {
+        sun_ray_count = 16u;
+        sun_share = 0.0f;
+    }
+    light += quick_pixel.sunlight.rgb * sun_share;
+    if (lamp_ray_count + sun_ray_count == 0u) {
+        write_pixel(pixel_index, light, frame, color_table, picture, linear_picture);
+        return;
+    }
+    uint next_ray = take_entries(
+        later_counts + LAMP_RAY_COUNTS(0u), lamp_ray_count + sun_ray_count,
+        atomic_load_explicit(&later_counts[5], memory_order_relaxed)
+    );
+    device LampListPixel& list_record = pixels[append_to_list(list_sizes_out, 2u)];
+    list_record.light = light;
+    list_record.pixel_index = pixel_index;
+    list_record.first_ray = next_ray;
+    list_record.lamp_ray_count = lamp_ray_count;
+    list_record.sun_ray_count = sun_ray_count;
+    if (next_ray == 0xffffffffu) return;
+    for (uint kept_index = 0; kept_index < KEPT_LAMP_COUNT; ++kept_index)
+        for (uint rays_left = missing_ray_bits[kept_index]; rays_left; rays_left &= rays_left - 1u) {
+            device LampListRay& ray = rays[next_ray++];
+            ray.pixel_index = pixel_index;
+            ray.target = ((quick_pixel.lamp_indices >> (5u * kept_index)) & 31u) | ctz(rays_left) << 5;
+#ifdef ZN_SOFT_LAMP_COUNT
+            ray.light = half4(quick_pixel.lamps[kept_index].rgb / 4.0h, 1.0h);
+#else
+            ray.light = half4(quick_pixel.lamps[kept_index].rgb / 16.0h, 1.0h);
+#endif
+        }
+    for (uint sample_index = 0; sample_index < sun_ray_count; ++sample_index) {
+        device LampListRay& ray = rays[next_ray++];
+        ray.pixel_index = pixel_index;
+        ray.target = 31u | sample_index << 5 | 4u << 9;
+        ray.light = 1.0h;
+    }
+}
+
+kernel void lamps_trace(uint entry_index [[thread_position_in_grid]], SCENE_ARGUMENTS, LATER_ARGUMENTS) {
+    uint first_of_round =
+             round ? atomic_load_explicit(&later_counts[LAMP_RAY_COUNTS(0u) + 3u], memory_order_relaxed) : 0u,
+         count = atomic_load_explicit(&later_counts[LAMP_RAY_COUNTS(round) + 3u], memory_order_relaxed);
+    if (entry_index >= count ||
+        first_of_round + entry_index >= atomic_load_explicit(&later_counts[5], memory_order_relaxed))
+        return;
+    MAKE_SCENE;
+    device LampListRay& entry_record = reinterpret_cast<device LampListRay*>(
+        later_memory + frame.width * frame.height * sizeof(LampListPixel)
+    )[first_of_round + entry_index];
+    uint target = entry_record.target, lamp_index = target & 31u, sample_index = (target >> 5) & 15u,
+         sun_part = target >> 9;
+    uint2 pixel = uint2(entry_record.pixel_index % frame.width, entry_record.pixel_index / frame.width);
+    constant CameraSample& sample = camera_samples[sample_index];
+#ifdef ZN_SOFT_LAMP_COUNT
+    if (lamp_index < 31u) {
+        float3 passed = 0.0f;
+        for (uint sample_of_four = sample_index; sample_of_four < 16u; sample_of_four += 4u) {
+            float3 direction = camera_ray(frame, camera_samples[sample_of_four], pixel), face_normal;
+            Hit hit = hit_and_face_from_raster(
+                scene, raster.read(pixel, sample_of_four).xy, camera_samples[sample_of_four].eye.xyz, direction,
+                face_normal
+            );
+            passed += light_of_soft_lamp(
+                sample_of_four,
+                start_of_soft_ray(camera_samples[sample_of_four].eye.xyz + direction * hit.distance, face_normal),
+                lamps[lamp_index], structure, scene
+            );
+        }
+        entry_record.light.rgb = half3(float3(entry_record.light.rgb) * passed * 0.25f);
         return;
     }
 #endif
-    float3 d = q_ray(F, sp, gid), Ng; Hit h = vis_geom(S, vis.read(gid, si).xy, sp.cam_pos.xyz, d, Ng);
-    float3 P = sp.cam_pos.xyz + d * h.t, o = P + Ng * (1e-4f + 2e-6f * length(P)), to = j < 4u ? sp.sun4[j & 3u].xyz : sp.sunt.xyz; float dist = INFINITY;
-    if (li < 31u) { light_target(lights[li], P, sp.lsmp.xy, to); to -= o; dist = max(length(to), 1e-6f); to /= dist; dist *= 0.9999f; }
-    r.c.rgb = half3(float3(r.c.rgb) * transmittance(as, S, o, to, dist, M_SH_OPAQUE, M_SH_TRANSP));
+    float3 direction = camera_ray(frame, sample, pixel), face_normal;
+    Hit hit =
+        hit_and_face_from_raster(scene, raster.read(pixel, sample_index).xy, sample.eye.xyz, direction, face_normal);
+    float3 place = sample.eye.xyz + direction * hit.distance,
+           ray_start = place + face_normal * (1e-4f + 2e-6f * length(place)),
+           ray_direction = sun_part < 4u ? sample.penumbra_directions[sun_part & 3u].xyz : sample.rim_direction.xyz;
+    float distance = INFINITY;
+    if (lamp_index < 31u) {
+        aim_at_lamp(lamps[lamp_index], place, sample.lamp_place_and_shutter_time.xy, ray_direction);
+        ray_direction -= ray_start;
+        distance = max(length(ray_direction), 1e-6f);
+        ray_direction /= distance;
+        distance *= 0.9999f;
+    }
+    entry_record.light.rgb = half3(
+        float3(entry_record.light.rgb) *
+        transmittance(structure, scene, ray_start, ray_direction, distance, MASK_SHADOW_OPAQUE, MASK_SHADOW_CLEAR)
+    );
 }
-kernel void lamps_sum(uint i [[thread_position_in_grid]], constant Frame& F [[buffer(13)]], texture3d<float> lut [[texture(2)]], device uchar4* out8 [[buffer(15)]], device float4* outf [[buffer(16)]], device const QPix* qp [[buffer(17)]],
-                      constant uint& round [[buffer(18)]], device atomic_uint* ln [[buffer(20)]], device uchar* ld [[buffer(21)]], device const uint* args2 [[buffer(29)]]) {
-    if (i >= args2[11]) return;
-    device LPix* px = reinterpret_cast<device LPix*>(ld); device LPixRay* rays = reinterpret_cast<device LPixRay*>(px + F.width * F.height);
-    LPix p = px[i]; uint pi = p.pi, more = 0u; float3 c = p.c;
-    if (p.lamps == 0xffffffffu || p.at == 0xffffffffu) return;
-    for (uint n = 0; n < p.lamps; ++n) c += float3(rays[p.at + n].c.rgb);
-    if (p.sun) {
-        float3 lo = 1e9f, hi = -1e9f, t = 0.0f;
-        for (uint n = 0; n < p.sun; ++n) { float3 v = float3(rays[p.at + p.lamps + n].c.rgb); lo = min(lo, v); hi = max(hi, v); t += v; }
-        if (round == 0u && any(hi - lo > 0.02f)) more = 64u; else c += qp[pi].b.rgb * t / float(p.sun);
+
+kernel void lamps_sum(
+    uint entry_index [[thread_position_in_grid]], constant FrameRecord& frame [[buffer(13)]],
+    texture3d<float> color_table [[texture(2)]], device uchar4* picture [[buffer(15)]],
+    device float4* linear_picture [[buffer(16)]], device const QuickPixel* quick_pixels [[buffer(17)]],
+    constant uint& round [[buffer(18)]], device atomic_uint* later_counts [[buffer(20)]],
+    device uchar* later_memory [[buffer(21)]], device const uint* list_sizes_out [[buffer(29)]]
+) {
+    if (entry_index >= list_sizes_out[11]) return;
+    device LampListPixel* pixels = reinterpret_cast<device LampListPixel*>(later_memory);
+    device LampListRay* rays = reinterpret_cast<device LampListRay*>(pixels + frame.width * frame.height);
+    LampListPixel list_record = pixels[entry_index];
+    uint pixel_index = list_record.pixel_index, more_rays = 0u;
+    float3 light = list_record.light;
+    if (list_record.lamp_ray_count == 0xffffffffu || list_record.first_ray == 0xffffffffu) return;
+    for (uint ray = 0; ray < list_record.lamp_ray_count; ++ray)
+        light += float3(rays[list_record.first_ray + ray].light.rgb);
+    if (list_record.sun_ray_count) {
+        float3 lowest = 1e9f, highest = -1e9f, passed_sum = 0.0f;
+        for (uint ray = 0; ray < list_record.sun_ray_count; ++ray) {
+            float3 passed = float3(rays[list_record.first_ray + list_record.lamp_ray_count + ray].light.rgb);
+            lowest = min(lowest, passed);
+            highest = max(highest, passed);
+            passed_sum += passed;
+        }
+        if (round == 0u && any(highest - lowest > 0.02f))
+            more_rays = 64u;
+        else
+            light += quick_pixels[pixel_index].sunlight.rgb * passed_sum / float(list_record.sun_ray_count);
     }
     if (round == 0u) {
-        uint first = atomic_load_explicit(&ln[LAMP_RAYS(0u) + 3u], memory_order_relaxed), room = atomic_load_explicit(&ln[5], memory_order_relaxed);
-        uint at = list_take(ln + LAMP_RAYS(1u), more, room - min(room, first));
-        if (more) {      // (written in the next round)
-            px[i].c = c; px[i].lamps = 0u; px[i].sun = 64u; px[i].at = at == 0xffffffffu ? at : first + at;
-            if (at != 0xffffffffu) for (uint n = 0; n < 64u; ++n) { device LPixRay& r = rays[first + at + n]; r.pi = pi; r.what = 31u | (n >> 2) << 5 | (n & 3u) << 9; r.c = 1.0h; }
+        uint first_of_round = atomic_load_explicit(&later_counts[LAMP_RAY_COUNTS(0u) + 3u], memory_order_relaxed),
+             room = atomic_load_explicit(&later_counts[5], memory_order_relaxed);
+        uint first_new_ray = take_entries(
+            later_counts + LAMP_RAY_COUNTS(1u), more_rays, room - min(room, first_of_round)
+        );
+        if (more_rays) { // (written in the next round)
+            pixels[entry_index].light = light;
+            pixels[entry_index].lamp_ray_count = 0u;
+            pixels[entry_index].sun_ray_count = 64u;
+            pixels[entry_index].first_ray =
+                first_new_ray == 0xffffffffu ? first_new_ray : first_of_round + first_new_ray;
+            if (first_new_ray != 0xffffffffu)
+                for (uint ray = 0; ray < 64u; ++ray) {
+                    device LampListRay& entry_record = rays[first_of_round + first_new_ray + ray];
+                    entry_record.pixel_index = pixel_index;
+                    entry_record.target = 31u | (ray >> 2) << 5 | (ray & 3u) << 9;
+                    entry_record.light = 1.0h;
+                }
             return;
         }
-        px[i].lamps = 0xffffffffu;
+        pixels[entry_index].lamp_ray_count = 0xffffffffu;
     }
-    q_write(pi, c, F, lut, out8, outf);
+    write_pixel(pixel_index, light, frame, color_table, picture, linear_picture);
 }
 #endif

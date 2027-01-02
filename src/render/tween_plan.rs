@@ -1,83 +1,264 @@
-//! --tween: which frames can be taken from two finished ones. Compares a frame's tracks with those of its two neighbours: lamps that flicker, materials that jump, objects that do not move evenly.
-//! Runs once for each frame between two others, on the CPU. In: tracks.json. Out: a reason to draw the frame in full, or the objects to draw anew.
+//! --tween: which frames can be taken from two finished ones. Compares a frame's tracks with those of its two
+//! neighbours: lamps that flicker, materials that jump, objects that do not move evenly. Runs once for each frame
+//! between two others, on the CPU. In: tracks.json. Out: a reason to draw the frame in full, or the objects to draw
+//! anew.
 use super::*;
+use crate::scene::{FrameTrack, ObjectState, Scene};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
-/// (--tween) Turned by more than 8 degrees (a fan): each of its faces has had other light in the frames before and after, both may be dark where this one shines
-pub(super) fn turned(a: &M4, b: &M4) -> bool {
-    let (a, b) = (mat3_of(a), mat3_of(b));
-    a != b && (0..3).any(|c| a.col(c).normalize_or_zero().dot(b.col(c).normalize_or_zero()) < 0.99)
+/// So many boxes `boxes_of_changes` gives at most; the last one holds the rest.
+const MOST_CHANGE_BOXES: usize = 16;
+/// Each box is this much larger than what it holds, in metres.
+const CHANGE_BOX_MARGIN: f32 = 0.05;
+
+/// Turned by more than 8 degrees (a fan): each of its faces has had other light in the frames before and after, both
+/// may be dark where this one shines.
+pub(super) fn has_turned(object_matrix: &Matrix, other_matrix: &Matrix) -> bool {
+    let (axes, other_axes) = (
+        rotation_and_scale_of(object_matrix),
+        rotation_and_scale_of(other_matrix),
+    );
+    let cos_between = |axis: usize| {
+        let axis_direction = axes.col(axis).normalize_or_zero();
+        axis_direction.dot(other_axes.col(axis).normalize_or_zero())
+    };
+    axes != other_axes && (0..3).any(|axis| cos_between(axis) < 0.99)
 }
 
-/// (--tween) The lamps of frame f lie between those of the two it would take from, within 2 % of an even change: nothing flashes, nothing is switched
-pub(super) fn steady(sc: &crate::scene::Scene, fa: i32, f: i32, fb: i32) -> bool {
-    let track = |f: i32| sc.tracks.iter().find(|t| t.frame == f).unwrap();
-    let (a, v, b, t) = (track(fa), track(f), track(fb), (f - fa) as f64 / (fb - fa) as f64);
-    a.lights.len() == v.lights.len() && b.lights.len() == v.lights.len() && (0..v.lights.len()).all(|i| a.lights[i].0 == v.lights[i].0 && b.lights[i].0 == v.lights[i].0 && near(&a.lights[i].1, &v.lights[i].1, &b.lights[i].1, t))
+/// A frame and the two that it would be taken from.
+struct FrameBetweenTwo<'s> {
+    track_before: &'s FrameTrack,
+    track_now: &'s FrameTrack,
+    track_after: &'s FrameTrack,
+    /// how far from the one to the other, 0 to 1
+    share_of_way: f64,
 }
 
-pub(super) fn near(a: &serde_json::Value, v: &serde_json::Value, b: &serde_json::Value, t: f64) -> bool {
-    use serde_json::Value;
-    match (a, v, b) {
-        (Value::Number(a), Value::Number(v), Value::Number(b)) => {
-            let (a, v, b) = (a.as_f64().unwrap_or(0.0), v.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
-            (a + (b - a) * t - v).abs() <= 0.02 * a.abs().max(b.abs()).max(v.abs()) + 1e-6
+impl<'s> FrameBetweenTwo<'s> {
+    fn of(scene: &'s Scene, frame_before: i32, frame_now: i32, frame_after: i32) -> Self {
+        let track_of_frame = |frame_number: i32| {
+            scene
+                .tracks
+                .iter()
+                .find(|track_of_frame| track_of_frame.frame_number == frame_number)
+                .unwrap()
+        };
+        FrameBetweenTwo {
+            track_before: track_of_frame(frame_before),
+            track_now: track_of_frame(frame_now),
+            track_after: track_of_frame(frame_after),
+            share_of_way: (frame_now - frame_before) as f64 / (frame_after - frame_before) as f64,
         }
-        (Value::Array(a), Value::Array(v), Value::Array(b)) => a.len() == v.len() && b.len() == v.len() && (0..v.len()).all(|i| near(&a[i], &v[i], &b[i], t)),
-        (Value::Object(a), Value::Object(v), Value::Object(b)) => a.len() == v.len() && b.len() == v.len() && v.iter().all(|(k, v)| a.get(k).zip(b.get(k)).is_some_and(|(a, b)| near(a, v, b, t))),
-        _ => a == v && b == v,
     }
 }
 
-/// the materials that do not change evenly between fa and fb
-pub(super) fn uneven(sc: &crate::scene::Scene, fa: i32, f: i32, fb: i32) -> std::collections::HashSet<usize> {
-    let track = |f: i32| sc.tracks.iter().find(|t| t.frame == f).unwrap();
-    let (a, v, b, t) = (track(fa), track(f), track(fb), (f - fa) as f64 / (fb - fa) as f64);
-    let of = |x: &crate::scene::FrameTrack, m: usize| x.materials.iter().find(|y| y.0 == m).map(|y| y.1.clone()).unwrap_or(serde_json::Value::Null);
-    [a, v, b].iter().flat_map(|x| x.materials.iter().map(|y| y.0)).filter(|&m| {
-        let (a, v, b) = (of(a, m), of(v, m), of(b, m));
-        // (what a value inside a node graph does to the look is not known: any change of it counts)
-        let g = |x: &serde_json::Value| x.get("graph_set").cloned();
-        g(&a) != g(&v) || g(&b) != g(&v) || !near(&a, &v, &b, t)
-    }).collect()
+/// The lamps of a frame lie between those of the two it would take from, within 2 % of an even change: nothing
+/// flashes, nothing is switched.
+pub(super) fn lamps_change_evenly(scene: &Scene, frame_before: i32, frame_now: i32, frame_after: i32) -> bool {
+    let FrameBetweenTwo {
+        track_before,
+        track_now,
+        track_after,
+        share_of_way,
+    } = FrameBetweenTwo::of(scene, frame_before, frame_now, frame_after);
+    track_before.lights.len() == track_now.lights.len()
+        && track_after.lights.len() == track_now.lights.len()
+        && (0..track_now.lights.len()).all(|light_index| {
+            track_before.lights[light_index].0 == track_now.lights[light_index].0
+                && track_after.lights[light_index].0 == track_now.lights[light_index].0
+                && lies_on_even_change(
+                    &track_before.lights[light_index].1,
+                    &track_now.lights[light_index].1,
+                    &track_after.lights[light_index].1,
+                    share_of_way,
+                )
+        })
 }
 
-/// the boxes (lowest, highest corner) of all that moves, comes, goes or changes its shape in these frames; more than 16: the last one holds the rest
-pub(super) fn restless(sc: &crate::scene::Scene, frames: &[i32], state_of: &dyn Fn(&crate::scene::FrameTrack) -> Vec<crate::scene::ObjState>) -> Vec<[f32; 4]> {
-    let all: Vec<_> = sc.tracks.iter().filter(|t| frames.contains(&t.frame)).map(state_of).collect();
-    let mut out: Vec<[f32; 4]> = Vec::new();
-    let Some(first) = all.first() else { return out };
-    let looks = |t: &crate::scene::FrameTrack, m: usize| t.materials.iter().find(|x| x.0 == m).map(|x| x.1.clone());
-    let within: Vec<_> = sc.tracks.iter().filter(|t| frames.contains(&t.frame)).collect();
-    let mut changing: Vec<usize> = within.iter().flat_map(|t| t.materials.iter().map(|x| x.0)).collect();
-    changing.sort();
-    changing.dedup();
-    changing.retain(|&m| within.iter().any(|t| looks(t, m) != looks(within[0], m)));
-    for oi in 0..first.len() {
-        if !first[oi].mats.iter().flatten().any(|m| changing.contains(m)) && all.iter().all(|s| s[oi].matrix == first[oi].matrix && s[oi].mesh == first[oi].mesh && s[oi].visible == first[oi].visible && s[oi].mats == first[oi].mats) {
+/// Every number in `value_now` is where an even change from `value_before` to `value_after` has it, within 2 %; all else is the same.
+fn lies_on_even_change(value_before: &Value, value_now: &Value, value_after: &Value, share_of_way: f64) -> bool {
+    match (value_before, value_now, value_after) {
+        (Value::Number(value_before), Value::Number(value_now), Value::Number(value_after)) => {
+            let [value_before, value_now, value_after] =
+                [value_before, value_now, value_after].map(|number| number.as_f64().unwrap_or(0.0));
+            let largest_size = value_before.abs().max(value_after.abs()).max(value_now.abs());
+            (value_before + (value_after - value_before) * share_of_way - value_now).abs() <= 0.02 * largest_size + 1e-6
+        }
+        (Value::Array(value_before), Value::Array(value_now), Value::Array(value_after)) => {
+            value_before.len() == value_now.len()
+                && value_after.len() == value_now.len()
+                && (0..value_now.len()).all(|value_index| {
+                    lies_on_even_change(
+                        &value_before[value_index],
+                        &value_now[value_index],
+                        &value_after[value_index],
+                        share_of_way,
+                    )
+                })
+        }
+        (Value::Object(value_before), Value::Object(value_now), Value::Object(value_after)) => {
+            value_before.len() == value_now.len()
+                && value_after.len() == value_now.len()
+                && value_now.iter().all(|(key, value_now)| {
+                    let values_beside = value_before.get(key).zip(value_after.get(key));
+                    values_beside.is_some_and(|(value_before, value_after)| {
+                        lies_on_even_change(value_before, value_now, value_after, share_of_way)
+                    })
+                })
+        }
+        _ => value_before == value_now && value_after == value_now,
+    }
+}
+
+/// What the track says of a material in its frame.
+fn material_change_in<'t>(track: &'t FrameTrack, material_index: usize) -> Option<&'t Value> {
+    let mut material_changes = track.materials.iter();
+    material_changes
+        .find(|(changed_material, _)| *changed_material == material_index)
+        .map(|(_, material_change)| material_change)
+}
+
+/// The materials that do not change evenly between the two neighbours of a frame.
+pub(super) fn find_uneven_materials(
+    scene: &Scene,
+    frame_before: i32,
+    frame_now: i32,
+    frame_after: i32,
+) -> HashSet<usize> {
+    let FrameBetweenTwo {
+        track_before,
+        track_now,
+        track_after,
+        share_of_way,
+    } = FrameBetweenTwo::of(scene, frame_before, frame_now, frame_after);
+    let changes_evenly = |material_index: usize| {
+        let [track_before, track_now, track_after] = [track_before, track_now, track_after]
+            .map(|track| material_change_in(track, material_index).unwrap_or(&Value::Null));
+        // (what a value inside a node graph does to the look is not known: any change of it counts)
+        let graph_values_in = |material_change: &Value| material_change.get("graph_set").cloned();
+        graph_values_in(track_before) == graph_values_in(track_now)
+            && graph_values_in(track_after) == graph_values_in(track_now)
+            && lies_on_even_change(track_before, track_now, track_after, share_of_way)
+    };
+    [track_before, track_now, track_after]
+        .iter()
+        .flat_map(|track| track.materials.iter().map(|(material_index, _)| *material_index))
+        .filter(|&material_index| !changes_evenly(material_index))
+        .collect()
+}
+
+/// Lowest and highest corner.
+type BoxCorners = ([f32; 3], [f32; 3]);
+const EMPTY_BOX: BoxCorners = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+
+fn extend_box(box_corners: &mut BoxCorners, lowest: [f32; 3], highest: [f32; 3]) {
+    for axis in 0..3 {
+        box_corners.0[axis] = box_corners.0[axis].min(lowest[axis]);
+        box_corners.1[axis] = box_corners.1[axis].max(highest[axis]);
+    }
+}
+
+/// The boxes (lowest, highest corner) of all that moves, comes, goes or changes its shape or look in these frames.
+pub(super) fn boxes_of_changes(
+    scene: &Scene,
+    frame_numbers: &[i32],
+    object_states_at: &dyn Fn(&FrameTrack) -> Vec<ObjectState>,
+) -> Vec<[f32; 4]> {
+    let tracks: Vec<_> = scene
+        .tracks
+        .iter()
+        .filter(|track| frame_numbers.contains(&track.frame_number))
+        .collect();
+    let states_of_frames: Vec<_> = tracks.iter().map(|track| object_states_at(track)).collect();
+    let mut change_boxes: Vec<BoxCorners> = Vec::new();
+    let Some(first_states) = states_of_frames.first() else {
+        return vec![];
+    };
+    let changing_materials = find_changing_materials(&tracks);
+    for object_index in 0..first_states.len() {
+        let mut object_materials = first_states[object_index].material_of_slot.iter().flatten();
+        let has_changing_material = object_materials.any(|material_index| changing_materials.contains(material_index));
+        let stays_the_same = |object_states: &Vec<ObjectState>| {
+            object_states[object_index].matrix == first_states[object_index].matrix
+                && object_states[object_index].mesh_index == first_states[object_index].mesh_index
+                && object_states[object_index].is_visible == first_states[object_index].is_visible
+                && object_states[object_index].material_of_slot == first_states[object_index].material_of_slot
+        };
+        if !has_changing_material && states_of_frames.iter().all(stays_the_same) {
             continue;
         }
-        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        let mut known: std::collections::HashMap<usize, ([f32; 3], [f32; 3])> = Default::default();
-        for s in all.iter().map(|s| &s[oi]).filter(|s| s.visible) {
-            let Some(mi) = s.mesh else { continue };
-            let (a, b) = *known.entry(mi).or_insert_with(|| sc.meshes[mi].pos.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(a, b), p| (std::array::from_fn(|i| a[i].min(p[i])), std::array::from_fn(|i| b[i].max(p[i])))));
-            if a[0] > b[0] { continue }
-            for c in 0..8 {
-                let p = [if c & 1 == 0 { a[0] } else { b[0] }, if c & 2 == 0 { a[1] } else { b[1] }, if c & 4 == 0 { a[2] } else { b[2] }];
-                for i in 0..3 {
-                    let m = row(&s.matrix, i);
-                    let v = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
-                    lo[i] = lo[i].min(v - 0.05);
-                    hi[i] = hi[i].max(v + 0.05);
-                }
-            }
+        let box_corners = box_around_object_states(
+            scene,
+            states_of_frames
+                .iter()
+                .map(|object_states| &object_states[object_index]),
+        );
+        if box_corners.0[0] > box_corners.1[0] {
+            continue;
         }
-        if lo[0] > hi[0] { continue }
-        if out.len() < 32 {
-            out.extend([[lo[0], lo[1], lo[2], 0.0], [hi[0], hi[1], hi[2], 0.0]]);
+        if change_boxes.len() < MOST_CHANGE_BOXES {
+            change_boxes.push(box_corners);
         } else {
-            for i in 0..3 { out[30][i] = out[30][i].min(lo[i]); out[31][i] = out[31][i].max(hi[i]); }
+            extend_box(&mut change_boxes[MOST_CHANGE_BOXES - 1], box_corners.0, box_corners.1);
         }
     }
-    out
+    let as_shader_corner = |[x, y, z]: [f32; 3]| [x, y, z, 0.0];
+    change_boxes
+        .iter()
+        .flat_map(|(lowest, highest)| [as_shader_corner(*lowest), as_shader_corner(*highest)])
+        .collect()
+}
+
+fn find_changing_materials(tracks: &[&FrameTrack]) -> HashSet<usize> {
+    let material_changes = tracks.iter().flat_map(|track| track.materials.iter());
+    let has_changed = |material_index: &usize| {
+        tracks
+            .iter()
+            .any(|track| material_change_in(track, *material_index) != material_change_in(tracks[0], *material_index))
+    };
+    material_changes
+        .map(|(material_index, _)| *material_index)
+        .filter(has_changed)
+        .collect()
+}
+
+/// The box round one object in all of its states where it can be seen.
+fn box_around_object_states<'s>(scene: &Scene, object_states: impl Iterator<Item = &'s ObjectState>) -> BoxCorners {
+    let mut box_in_world = EMPTY_BOX;
+    let mut corners_of_mesh: HashMap<usize, BoxCorners> = HashMap::new();
+    for object_state in object_states.filter(|object_state| object_state.is_visible) {
+        let Some(mesh_index) = object_state.mesh_index else {
+            continue;
+        };
+        let (lowest, highest) = *corners_of_mesh.entry(mesh_index).or_insert_with(|| {
+            let mut box_of_mesh = EMPTY_BOX;
+            for &position in &scene.meshes[mesh_index].positions {
+                extend_box(&mut box_of_mesh, position, position);
+            }
+            box_of_mesh
+        });
+        if lowest[0] > highest[0] {
+            continue;
+        }
+        for corner_index in 0..8 {
+            let corner: [f32; 3] = std::array::from_fn(|axis| {
+                if corner_index & (1 << axis) == 0 {
+                    lowest[axis]
+                } else {
+                    highest[axis]
+                }
+            });
+            let corner_in_world: [f32; 3] = std::array::from_fn(|axis| {
+                let matrix_row = matrix_row(&object_state.matrix, axis);
+                matrix_row[0] * corner[0] + matrix_row[1] * corner[1] + matrix_row[2] * corner[2] + matrix_row[3]
+            });
+            extend_box(
+                &mut box_in_world,
+                corner_in_world.map(|position| position - CHANGE_BOX_MARGIN),
+                corner_in_world.map(|position| position + CHANGE_BOX_MARGIN),
+            );
+        }
+    }
+    box_in_world
 }

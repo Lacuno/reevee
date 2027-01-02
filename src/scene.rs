@@ -1,107 +1,130 @@
-//! Scene format v0 (docs/SCENE_FORMAT.md): scene.json, geom.bin, tracks.json, sky.exr, view LUT.
-//! The loader is tolerant: unknown keys are ignored, most keys have defaults, ids may be indices or names.
+//! A scene as it is in memory. Its folder (format v0, docs/SCENE_FORMAT.md) holds scene.json, geom.bin, tracks.json, and
+//! maybe a sky (EXR), images and a table of colours. The reader is patient: unknown words are ignored, most words have
+//! a value that stands for them, and a mesh or material may be named by its number or its name.
+mod geometry_file;
+mod images;
 mod json;
 mod load;
+mod mirrored_meshes;
+mod split_mesh;
+mod tracks_file;
+pub(crate) use images::*;
 pub(crate) use json::*;
-pub(crate) use load::*;
 use serde::Deserialize;
 use serde_json::Value;
+pub(crate) use split_mesh::*;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub type M4 = [f32; 16]; // row-major, Blender's matrix_world
+/// Blender's matrix_world, row by row.
+pub type Matrix = [f32; 16];
 
-/// One object override in a frame of tracks.json.
+pub struct Scene {
+    /// scene.json
+    pub description: SceneDescription,
+    pub meshes: Vec<Mesh>,
+    pub mesh_of_object: Vec<Option<usize>>,
+    /// by object and material slot
+    pub materials_of_object: Vec<Vec<Option<usize>>>,
+    pub textures: Vec<Texture>,
+    pub texture_index_by_file: HashMap<String, usize>,
+    pub tracks: Vec<FrameTrack>,
+    pub sky: Option<SkyImage>,
+    pub color_table: Option<ColorTable>,
+    pub warnings: Vec<String>,
+    /// the materials as scene.json has them, for frames that change a word of them
+    pub material_json: Vec<Value>,
+}
+
+/// One frame of tracks.json: the camera, and what differs from scene.json.
+#[derive(Clone, Debug)]
+pub struct FrameTrack {
+    pub frame_number: i32,
+    pub camera: CameraDescription,
+    /// when the shutter opens and when it closes
+    pub camera_before: Option<CameraDescription>,
+    pub camera_after: Option<CameraDescription>,
+    pub objects: Vec<ObjectChange>,
+    /// by number, with the words that change
+    pub materials: Vec<(usize, Value)>,
+    pub lights: Vec<(usize, Value)>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObjOverride {
-    pub object: usize,
-    pub matrix: Option<M4>,
+pub struct ObjectChange {
+    pub object_index: usize,
+    pub matrix: Option<Matrix>,
     pub visible: Option<bool>,
-    pub mesh: Option<usize>,
+    pub mesh_index: Option<usize>,
     pub materials: Option<Vec<Option<usize>>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct FrameTrack {
-    pub frame: i32,
-    pub camera: CameraDesc,
-    pub cam_prev: Option<CameraDesc>,
-    pub cam_next: Option<CameraDesc>,
-    pub objects: Vec<ObjOverride>,
-    pub materials: Vec<(usize, Value)>,
-    pub lights: Vec<(usize, Value)>,
+/// An object in one frame: scene.json with that frame's changes.
+#[derive(Clone, PartialEq)]
+pub struct ObjectState {
+    pub mesh_index: Option<usize>,
+    pub matrix: Matrix,
+    pub is_visible: bool,
+    /// by material slot
+    pub material_of_slot: Vec<Option<usize>>,
 }
 
 #[derive(Clone)]
 pub struct Mesh {
     pub name: String,
-    pub pos: Vec<[f32; 3]>,
-    pub nrm: Vec<[f32; 3]>,
-    pub uv: Vec<[f32; 2]>,
-    pub idx: Vec<u32>,
-    pub tmat: Vec<u16>,
-    pub attrs: Vec<Attr>,
-    pub uv0_name: Option<String>,
-    /// The copy a mirrored object shows (`mirror_meshes`): wound the right way round in the world, the wrong way in its own space.
-    pub mirrored: bool,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    /// three for each triangle
+    pub indices: Vec<u32>,
+    /// of each triangle
+    pub material_slots: Vec<u16>,
+    pub attributes: Vec<MeshAttribute>,
+    pub uv_map_name: Option<String>,
+    /// the copy that a mirrored object shows (`mirrored_meshes.rs`): wound the right way round in the world, the wrong
+    /// way in its own space
+    pub is_mirrored: bool,
 }
 
-/// A mesh attribute: `comps` floats per vertex.
 #[derive(Clone)]
-pub struct Attr {
+pub struct MeshAttribute {
     pub name: String,
-    pub comps: usize,
-    pub data: Vec<f32>,
+    /// so many numbers for each vertex
+    pub component_count: usize,
+    pub vertex_values: Vec<f32>,
 }
 
+/// An image, four numbers a pixel, the top row first, in one of three forms.
+#[derive(Default)]
 pub struct Texture {
-    pub w: u32,
-    pub h: u32,
-    pub srgb: bool,
-    /// RGBA8 (top row first) or RGBA32F
-    pub rgba8: Option<Vec<u8>>,
-    pub rgbaf: Option<Vec<f32>>,
-    /// RGBA16F, where every number of the file is one (half the memory)
-    pub rgbah: Option<Vec<u16>>,
-    /// its contents, for a stored light cache's key
-    pub key: [u64; 2],
-    /// An earlier picture with the same file contents and colour space
-    pub same: Option<usize>,
+    pub width: u32,
+    pub height: u32,
+    /// its bytes are in sRGB
+    pub is_srgb: bool,
+    pub bytes: Option<Vec<u8>>,
+    pub floats: Option<Vec<f32>>,
+    /// where every number of the file is one: half the memory
+    pub half_floats: Option<Vec<u16>>,
+    /// of its pixels: part of the hash that stored light is found by
+    pub content_hash: [u64; 2],
+    /// an earlier image with the same file contents and colour space; then this one holds no pixels
+    pub same_as_texture: Option<usize>,
 }
 
-pub struct Equirect {
-    pub w: u32,
-    pub h: u32,
-    pub rgba: Vec<f32>, // top row first
+pub struct SkyImage {
+    pub width: u32,
+    pub height: u32,
+    /// four numbers each, the top row first
+    pub rgba_values: Vec<f32>,
 }
 
-pub struct Lut {
-    pub n: u32,
-    pub rgba: Vec<f32>, // r fastest
-    /// shaper: type (0 linear, 1 log2 stops, 2 sRGB OETF), lo, hi, mid
-    pub shaper: [f32; 4],
+/// The view's look: a cube of colours.
+pub struct ColorTable {
+    /// of one side
+    pub side_length: u32,
+    /// four numbers each, red runs fastest
+    pub rgba_values: Vec<f32>,
+    /// how light becomes a place in the table: the kind (0 linear, 1 in log2 stops, 2 sRGB's curve), the lowest and the
+    /// highest value, and middle grey
+    pub shaper_values: [f32; 4],
 }
-
-/// Per-object state of one frame (scene.json plus that frame's track overrides).
-#[derive(Clone, PartialEq)]
-pub struct ObjState {
-    pub mesh: Option<usize>,
-    pub matrix: M4,
-    pub visible: bool,
-    pub mats: Vec<Option<usize>>,
-}
-
-pub struct Scene {
-    pub json: SceneJson,
-    pub meshes: Vec<Mesh>,
-    pub mesh_of: Vec<Option<usize>>,        // per object
-    pub mats_of: Vec<Vec<Option<usize>>>,  // per object, slot -> material
-    pub textures: Vec<Texture>,
-    pub tex_index: HashMap<String, usize>,
-    pub tracks: Vec<FrameTrack>,
-    pub sky: Option<Equirect>,
-    pub lut: Option<Lut>,
-    pub warnings: Vec<String>,
-    pub raw_materials: Vec<Value>,
-}
-

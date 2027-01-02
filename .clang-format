@@ -1,0 +1,23 @@
+BasedOnStyle: LLVM
+Language: Cpp
+ColumnLimit: 120
+IndentWidth: 4
+ContinuationIndentWidth: 4
+AlignAfterOpenBracket: BlockIndent
+AlignOperands: DontAlign
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AlwaysBreakTemplateDeclarations: MultiLine
+BinPackArguments: true
+BinPackParameters: true
+BreakBeforeTernaryOperators: true
+SpaceAfterTemplateKeyword: true
+PointerAlignment: Left
+SortIncludes: Never
+IndentPPDirectives: None
+ReflowComments: true
+InsertBraces: false
+SeparateDefinitionBlocks: Always
+AlignTrailingComments: {Kind: Always}

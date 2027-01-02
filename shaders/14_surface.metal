@@ -1,173 +1,339 @@
-// `surface` turns a hit into a material ready for light: colour, roughness, metal, normal, glow, what shines through (record `Surf`), from the simple materials or from the scene's compiled
-// Blender nodes. With solid glass in the scene (ZN_BEND) also how a ray is bent and dimmed in it. In: a hit and how wide the ray is there. Called after every hit that is shaded.
+// `surface_at` turns a hit into a material ready for light: colour, roughness, metal, normal, glow, what shines through
+// (record `Surface`), from the simple materials or from the scene's compiled Blender nodes. With solid glass in the
+// scene (ZN_SOLID_GLASS) also how a ray is bent and dimmed in it. In: a hit and how wide the ray is there. Called after
+// every hit that is shaded.
 
-inline float2 equirect_uv(float3 d) {
-    float u = -atan2(d.y, d.x) / (2.0f * PI) + 0.5f;
-    float v = atan2(d.z, length(d.xy)) / PI + 0.5f;
+inline float2 sky_uv(float3 direction) {
+    float u = -atan2(direction.y, direction.x) / (2.0f * PI) + 0.5f;
+    float v = atan2(direction.z, length(direction.xy)) / PI + 0.5f;
     return float2(u, 1.0f - v);
 }
 
-struct Surf { float3 P, N, Ng; float2 uv; float3 base; float metallic, rough, transmission, ior, spec, bsdf; float3 emission; float lod_uv; bool haze; int slot_rho, slot_em; uint lobe; bool graph; float3 behind;
-#ifdef ZN_BEND
-    bool bend; uint gflags; float3 sigma;
+struct Surface {
+    float3 place, normal, face_normal;
+    float2 uv;
+    float3 base_color;
+    float metallic, roughness, transmission, ior, specular, surface_weight;
+    float3 emission;
+    float footprint_level;
+    bool gets_haze;
+    int reflectance_slot, emission_slot;
+    uint lobe;
+    bool is_from_graph;
+    float3 behind;
+#ifdef ZN_SOLID_GLASS
+    bool is_solid_glass;
+    uint material_flags;
+    float3 absorption;
 #endif
 };
-// a bumped metal's normal comes turned already (`surface`), so `shine_cut` does not see it: its share, where a mirror ray is sent. Turned = the view is mirrored to just above the face
-inline float metal_cut(thread const Surf& s, float3 d) {
-    if (s.metallic <= 0.5f) return 1.0f;
-    float c = dot(s.N, s.Ng); return c < 0.9999f && dot(reflect(d, s.N), s.Ng) < 0.0102f ? 1.0f - 0.3f * sqrt(saturate(1.0f - c * c)) : 1.0f;
+
+// The normal of a bumped metal comes turned already (`surface_at`), so `share_outside_face` does not see it. This is
+// its share, where a mirror ray is sent. Turned means: the view is mirrored to just above the face.
+inline float share_of_turned_metal(thread const Surface& surface, float3 direction) {
+    if (surface.metallic <= 0.5f) return 1.0f;
+    float cos_turned = dot(surface.normal, surface.face_normal);
+    return cos_turned < 0.9999f && dot(reflect(direction, surface.normal), surface.face_normal) < 0.0102f
+        ? 1.0f - 0.3f * sqrt(saturate(1.0f - cos_turned * cos_turned))
+        : 1.0f;
 }
 
-// how a ray sees the graphs: fp = the ray's width at the hit; eye.w = 1: the haze reads the distance to eye.xyz (Blender's View
-// Distance: from the camera, whatever the ray), 0: no haze (the light cache: haze between a surface and the camera is no
-// light in the scene).
-struct Look { float fp; float4 eye; };
-Surf surface(thread const Scn& S, Hit h, float3 d, float cone_len, Look look) {
-    GInst I = S.inst[h.inst]; GMesh M = S.mesh[I.mesh];
-    uint ib = M.idx_off + h.prim * 3;
-    uint i0 = M.vtx_off + S.idx[ib], i1 = M.vtx_off + S.idx[ib + 1], i2 = M.vtx_off + S.idx[ib + 2];
-    float b1 = h.bary.x, b2 = h.bary.y, b0 = 1.0f - b1 - b2;
-    float3 p0 = S.pos[i0], p1 = S.pos[i1], p2 = S.pos[i2];
-    Surf s;
-    s.P = xf_point(I, b0 * p0 + b1 * p1 + b2 * p2);
-    float3 e1 = xf_dir(I, p1 - p0), e2 = xf_dir(I, p2 - p0);
-    float3 ng = cross(e1, e2);
-    float wa = length(ng);
-    s.Ng = wa > 0.0f ? ng / wa : float3(0, 0, 1);
-    float3 n = b0 * float3(S.nrm[i0]) + b1 * float3(S.nrm[i1]) + b2 * float3(S.nrm[i2]);
-    s.N = normalize(xf_nrm(I, n));
-    if (!all(isfinite(s.N))) s.N = s.Ng;
-    if (dot(s.N, s.Ng) < 0.0f) s.N = -s.N;              // normals flipped against the winding: follow the winding
-    float2 t0 = S.uv[i0], t1 = S.uv[i1], t2 = S.uv[i2];
-    s.uv = b0 * t0 + b1 * t1 + b2 * t2;
-    float2 du1 = t1 - t0, du2 = t2 - t0;
-    float ua = abs(du1.x * du2.y - du1.y * du2.x);
-    float cosv = max(abs(dot(d, s.Ng)), 0.15f);
-    float fp = cone_len * S.F->pixel_angle / cosv;          // world footprint of a pixel at the hit
-    s.lod_uv = log2(max(fp * sqrt(ua / max(wa, 1e-12f)), 1e-12f));
-    if (!h.front) { s.Ng = -s.Ng; s.N = -s.N; }
+// How a ray sees the graphs: its width at the hit, and the eye. The eye's fourth number is 1 where the haze reads the
+// distance to it (Blender's View Distance: from the camera, whatever the ray), and 0 where there is no haze (stored
+// light: haze between a surface and the camera is no light in the scene).
+struct RayView {
+    float ray_width;
+    float4 eye_and_haze;
+};
 
-    GMat m = S.mat[mat_index(S, I, M, h.prim)];
-    s.base = m.base_color.rgb;
-    if (m.tex_base >= 0) s.base *= tex_s(S, m.tex_base, s.uv, s.lod_uv).rgb;
-    s.metallic = m.metallic;
-    if (m.tex_metal >= 0) s.metallic *= tex_s(S, m.tex_metal, s.uv, s.lod_uv).b;
-    s.rough = m.roughness;
-    if (m.tex_rough >= 0) s.rough *= tex_s(S, m.tex_rough, s.uv, s.lod_uv).g;
-    s.transmission = m.transmission; s.ior = m.ior; s.spec = m.specular; s.bsdf = m.bsdf;
-    s.lobe = LOBE_PRINCIPLED; s.graph = false; s.behind = float3(0.0f);
-    s.slot_rho = m.slot_rho; s.slot_em = m.slot_em;
-    s.haze = (m.flags & MF_HAZE) != 0;
-    s.emission = m.emission.rgb;
-    if (m.flags & MF_GRAPH) {
-        ZnCtx c = graph_ctx(S, I, M, m, h.prim, h.bary, h.front, s.P, s.N, s.Ng, d, look.fp, look.eye.w > 0.0f ? length(s.P - look.eye.xyz) : 0.0f);
-        c.bump = look.eye.w > 0.0f;
-        ZnSurface z;
-        graph_surface(c, m.zfunc, S.par + m.zpar, z);
-        s.graph = true; s.haze = false;        // the haze is part of the graph
-        s.behind = saturate(z.behind); s.emission = z.emission;
-        s.lobe = m.zlobe;
-        s.base = max(z.base, 0.0f); s.bsdf = z.bsdf; s.metallic = saturate(z.metallic); s.rough = saturate(z.rough);
-        s.spec = max(z.spec, 0.0f); s.transmission = saturate(z.transmission); s.ior = max(z.ior, 1.0f);
-        if (m.zlobe == LOBE_DIFFUSE) { s.base = max(z.diffuse, 0.0f); s.bsdf = 1.0f; s.metallic = 0.0f; s.spec = 0.0f; s.rough = 1.0f; s.transmission = 0.0f; }
-        else if (m.zlobe == LOBE_GLOSSY) { s.base = max(z.glossy, 0.0f); s.bsdf = 1.0f; s.metallic = 1.0f; s.spec = 0.0f; s.rough = saturate(z.glossy_rough); s.transmission = 0.0f; }
-        else if (all(isfinite(z.N))) s.N = z.N;
-#if defined(ZN_IMAGES) && !defined(ZN_NO_BEND) // (not in scenes without pictures, whose results stay as they were)
-        // a bumped normal must not mirror the view into the surface itself: it is turned towards the face until the mirrored ray just clears it
-        if (s.metallic > 0.5f) s.N = shine_normal(s.N, s.Ng, d);   // metal only: other surfaces need this normal for their diffuse light. (The mirror's share: `metal_cut`)
+Surface surface_at(thread const Scene& scene, Hit hit, float3 direction, float way_from_eye, RayView view) {
+    InstanceRecord object = scene.objects[hit.instance_index];
+    MeshRecord meshes = scene.meshes[object.mesh_index];
+    uint first_index = meshes.first_index + hit.triangle_index * 3;
+    uint vertex_0 = meshes.first_vertex + scene.indices[first_index],
+         vertex_1 = meshes.first_vertex + scene.indices[first_index + 1],
+         vertex_2 = meshes.first_vertex + scene.indices[first_index + 2];
+    float weight_1 = hit.bary.x, weight_2 = hit.bary.y, weight_0 = 1.0f - weight_1 - weight_2;
+    float3 place_0 = scene.positions[vertex_0], place_1 = scene.positions[vertex_1],
+           place_2 = scene.positions[vertex_2];
+    Surface surface;
+    surface.place = place_to_world(object, weight_0 * place_0 + weight_1 * place_1 + weight_2 * place_2);
+    float3 edge_1 = direction_to_world(object, place_1 - place_0),
+           edge_2 = direction_to_world(object, place_2 - place_0);
+    float3 normal_by_area = cross(edge_1, edge_2);
+    float double_area = length(normal_by_area);
+    surface.face_normal = double_area > 0.0f ? normal_by_area / double_area : float3(0, 0, 1);
+    float3 smooth_normal = weight_0 * float3(scene.normals[vertex_0]) + weight_1 * float3(scene.normals[vertex_1]) +
+        weight_2 * float3(scene.normals[vertex_2]);
+    surface.normal = normalize(normal_to_world(object, smooth_normal));
+    if (!all(isfinite(surface.normal))) surface.normal = surface.face_normal;
+    // normals turned against the winding follow the winding
+    if (dot(surface.normal, surface.face_normal) < 0.0f) surface.normal = -surface.normal;
+    float2 uv_0 = scene.uvs[vertex_0], uv_1 = scene.uvs[vertex_1], uv_2 = scene.uvs[vertex_2];
+    surface.uv = weight_0 * uv_0 + weight_1 * uv_1 + weight_2 * uv_2;
+    float2 uv_edge_1 = uv_1 - uv_0, uv_edge_2 = uv_2 - uv_0;
+    float uv_area = abs(uv_edge_1.x * uv_edge_2.y - uv_edge_1.y * uv_edge_2.x);
+    float cos_view = max(abs(dot(direction, surface.face_normal)), 0.15f);
+    float pixel_width = way_from_eye * scene.frame->pixel_angle / cos_view; // a pixel's size on the surface
+    surface.footprint_level = log2(max(pixel_width * sqrt(uv_area / max(double_area, 1e-12f)), 1e-12f));
+    if (!hit.is_front) {
+        surface.face_normal = -surface.face_normal;
+        surface.normal = -surface.normal;
+    }
+
+    MaterialRecord material = scene.materials[material_index(scene, object, meshes, hit.triangle_index)];
+    surface.base_color = material.base_color.rgb;
+    if (material.base_color_texture >= 0)
+        surface.base_color *=
+            sample_texture(scene, material.base_color_texture, surface.uv, surface.footprint_level).rgb;
+    surface.metallic = material.metallic;
+    if (material.metallic_texture >= 0)
+        surface.metallic *= sample_texture(scene, material.metallic_texture, surface.uv, surface.footprint_level).b;
+    surface.roughness = material.roughness;
+    if (material.roughness_texture >= 0)
+        surface.roughness *= sample_texture(scene, material.roughness_texture, surface.uv, surface.footprint_level).g;
+    surface.transmission = material.transmission;
+    surface.ior = material.ior;
+    surface.specular = material.specular;
+    surface.surface_weight = material.surface_weight;
+    surface.lobe = LOBE_PRINCIPLED;
+    surface.is_from_graph = false;
+    surface.behind = float3(0.0f);
+    surface.reflectance_slot = material.reflectance_slot;
+    surface.emission_slot = material.emission_slot;
+    surface.gets_haze = (material.flags & MF_HAZE) != 0;
+    surface.emission = material.emission.rgb;
+    if (material.flags & MF_GRAPH) {
+        ZnPoint point = graph_point(
+            scene, object, meshes, material, hit.triangle_index, hit.bary, hit.is_front, surface.place, surface.normal,
+            surface.face_normal, direction, view.ray_width,
+            view.eye_and_haze.w > 0.0f ? length(surface.place - view.eye_and_haze.xyz) : 0.0f
+        );
+        point.uses_bumps = view.eye_and_haze.w > 0.0f;
+        ZnSurface graph;
+        ask_graph(point, material.graph_function, scene.graph_parameters + material.first_parameter, graph);
+        // the haze is part of the graph
+        surface.is_from_graph = true;
+        surface.gets_haze = false;
+        surface.behind = saturate(graph.behind);
+        surface.emission = graph.emission;
+        surface.lobe = material.graph_lobe;
+        surface.base_color = max(graph.base_color, 0.0f);
+        surface.surface_weight = graph.principled_weight;
+        surface.metallic = saturate(graph.metallic);
+        surface.roughness = saturate(graph.roughness);
+        surface.specular = max(graph.specular, 0.0f);
+        surface.transmission = saturate(graph.transmission);
+        surface.ior = max(graph.ior, 1.0f);
+        if (material.graph_lobe == LOBE_DIFFUSE) {
+            surface.base_color = max(graph.diffuse, 0.0f);
+            surface.surface_weight = 1.0f;
+            surface.metallic = 0.0f;
+            surface.specular = 0.0f;
+            surface.roughness = 1.0f;
+            surface.transmission = 0.0f;
+        } else if (material.graph_lobe == LOBE_GLOSSY) {
+            surface.base_color = max(graph.glossy, 0.0f);
+            surface.surface_weight = 1.0f;
+            surface.metallic = 1.0f;
+            surface.specular = 0.0f;
+            surface.roughness = saturate(graph.glossy_roughness);
+            surface.transmission = 0.0f;
+        } else if (all(isfinite(graph.normal)))
+            surface.normal = graph.normal;
+#if defined(ZN_IMAGES) &&                                                                                              \
+    !defined(ZN_KEEPS_BUMPED_NORMALS) // (not in scenes without pictures, whose results stay as they were)
+        // A bumped normal must not mirror the view into the surface itself: it is turned towards the face until the
+        // mirrored ray just clears it. Metal only: other surfaces need this normal for their diffuse light. (The
+        // mirror's share: `share_of_turned_metal`)
+        if (surface.metallic > 0.5f) surface.normal = normal_for_mirror(surface.normal, surface.face_normal, direction);
 #endif
     }
-    if (m.tex_emission >= 0) s.emission *= tex_s(S, m.tex_emission, s.uv, s.lod_uv).rgb;
-    if (m.tex_normal >= 0 && m.normal_strength > 0.0f) {
-        float r = du1.x * du2.y - du1.y * du2.x;
-        if (abs(r) > 1e-12f) {
-            float3 T = (e1 * du2.y - e2 * du1.y) / r;
-            float3 B = (e2 * du1.x - e1 * du2.x) / r;
-            float3 N = s.N;
-            T = T - N * dot(N, T);
-            float tl = length(T);
-            if (tl > 1e-12f) {
-                T /= tl;
-                float sgn = dot(cross(N, T), B) < 0.0f ? -1.0f : 1.0f;
-                float3 Bv = cross(N, T) * sgn;
-                float3 tn = tex_s(S, m.tex_normal, s.uv, s.lod_uv).rgb * 2.0f - 1.0f;
-                float3 nm = normalize(T * tn.x + Bv * tn.y + N * tn.z);
-                float3 nn = normalize(mix(N, nm, m.normal_strength));
-                if (all(isfinite(nn))) s.N = nn;
+    if (material.emission_texture >= 0)
+        surface.emission *= sample_texture(scene, material.emission_texture, surface.uv, surface.footprint_level).rgb;
+    if (material.normal_texture >= 0 && material.normal_strength > 0.0f) {
+        float uv_area_signed = uv_edge_1.x * uv_edge_2.y - uv_edge_1.y * uv_edge_2.x;
+        if (abs(uv_area_signed) > 1e-12f) {
+            float3 tangent = (edge_1 * uv_edge_2.y - edge_2 * uv_edge_1.y) / uv_area_signed;
+            float3 bitangent_by_uv = (edge_2 * uv_edge_1.x - edge_1 * uv_edge_2.x) / uv_area_signed;
+            float3 old_normal = surface.normal;
+            tangent = tangent - old_normal * dot(old_normal, tangent);
+            float tangent_length = length(tangent);
+            if (tangent_length > 1e-12f) {
+                tangent /= tangent_length;
+                float handedness = dot(cross(old_normal, tangent), bitangent_by_uv) < 0.0f ? -1.0f : 1.0f;
+                float3 bitangent = cross(old_normal, tangent) * handedness;
+                float3 mapped_normal_color =
+                    sample_texture(scene, material.normal_texture, surface.uv, surface.footprint_level).rgb * 2.0f -
+                    1.0f;
+                float3 mapped_normal = normalize(
+                    tangent * mapped_normal_color.x + bitangent * mapped_normal_color.y +
+                        old_normal * mapped_normal_color.z
+                );
+                float3 mixed_normal = normalize(mix(old_normal, mapped_normal, material.normal_strength));
+                if (all(isfinite(mixed_normal))) surface.normal = mixed_normal;
             }
         }
     }
-    if (dot(s.N, s.Ng) < 0.0f) s.N = normalize(s.N - s.Ng * (dot(s.N, s.Ng) * 1.01f));
-#ifdef ZN_BEND
-    s.bend = s.transmission > 0.0f && bends(S, h.inst, h.prim); s.gflags = uint(m.flags); s.sigma = (m.flags & MF_ABSORB) ? m.base_color.rgb : float3(0.0f);
+    if (dot(surface.normal, surface.face_normal) < 0.0f)
+        surface.normal =
+            normalize(surface.normal - surface.face_normal * (dot(surface.normal, surface.face_normal) * 1.01f));
+#ifdef ZN_SOLID_GLASS
+    surface.is_solid_glass = surface.transmission > 0.0f && bends_light(scene, hit.instance_index, hit.triangle_index);
+    surface.material_flags = uint(material.flags);
+    surface.absorption = (material.flags & MF_ABSORB) ? material.base_color.rgb : float3(0.0f);
 #endif
-    return s;
+    return surface;
 }
-#ifdef ZN_BEND
-struct Bent { float3 R, D, r, t; float half_w; };       // the mirrored and the bent ray, what each carries (all that comes in: 1), and the half width of the lobe rough glass gives
-// u: two numbers for rough glass; wide: the ray is spread already. Then the same two numbers serve again, turned round, so that both faces throw the ray the same way (and each a
-// little less, 0.8): with 16 samples two numbers can be spread evenly, four cannot. gid: so few samples would show as so many shifted images, so the pixels of a 4 x 4 block take others
-inline Bent bend_at(thread const Surf& s, bool front, float3 d, float2 u, bool wide, uint2 gid) {
-    Bent b; float3 N = s.N; if (dot(N, d) > -1e-4f) N = s.Ng;
-    float a = 0.8f * s.rough * s.rough; b.half_w = 0.5f * a;
-    if (a > 1e-4f) {
-        // (within a pixel the 16 numbers stay as evenly spread as they are: a pixel moves them by up to a quarter of the way to the next one)
-        uint2 g = uint2((0xd8u >> (2u * (gid.x & 3u))) & 3u, (0xd8u >> (2u * (gid.y & 3u))) & 3u);
-        u = fract(u + (float2(g) + 0.5f) / 16.0f);
-        float th = atan(a * sqrt(u.x / max(1.0f - u.x, 1e-3f))), ph = 2.0f * PI * u.y + (wide ? PI : 0.0f);
-        float3 t = abs(N.z) < 0.999f ? normalize(cross(float3(0, 0, 1), N)) : float3(1, 0, 0);
-        float3 H = normalize(t * (sin(th) * cos(ph)) + cross(N, t) * (sin(th) * sin(ph)) + N * cos(th));
-        if (dot(H, d) < -1e-3f) N = H;
+#ifdef ZN_SOLID_GLASS
+// The mirrored and the bent ray, what each carries (all that comes in is 1), and half the width of the lobe that rough
+// glass gives.
+struct BentRays {
+    float3 mirrored_direction, bent_direction, mirrored_share, bent_share;
+    float half_width;
+};
+
+// `random`: two numbers for rough glass. `is_spread`: the ray is spread already; then the same two numbers serve again,
+// turned round, so that both faces throw the ray the same way (and each a little less, 0.8): with 16 samples two
+// numbers can be spread evenly, four cannot. So few samples would show as so many shifted images, so the pixels of a 4
+// x 4 block take others.
+inline BentRays
+bend_ray(thread const Surface& surface, bool is_front, float3 direction, float2 random, bool is_spread, uint2 pixel) {
+    BentRays bent_rays;
+    float3 half_normal = surface.normal;
+    if (dot(half_normal, direction) > -1e-4f) half_normal = surface.face_normal;
+    float lobe_width = 0.8f * surface.roughness * surface.roughness;
+    bent_rays.half_width = 0.5f * lobe_width;
+    if (lobe_width > 1e-4f) {
+        // (within a pixel the 16 numbers stay as evenly spread as they are: a pixel moves them by up to a quarter of
+        // the way to the next one)
+        uint2 place_in_block = uint2((0xd8u >> (2u * (pixel.x & 3u))) & 3u, (0xd8u >> (2u * (pixel.y & 3u))) & 3u);
+        random = fract(random + (float2(place_in_block) + 0.5f) / 16.0f);
+        float tilt_angle = atan(lobe_width * sqrt(random.x / max(1.0f - random.x, 1e-3f))),
+              turn_angle = 2.0f * PI * random.y + (is_spread ? PI : 0.0f);
+        float3 lobe_tangent =
+            abs(half_normal.z) < 0.999f ? normalize(cross(float3(0, 0, 1), half_normal)) : float3(1, 0, 0);
+        float3 half_vector = normalize(
+            lobe_tangent * (sin(tilt_angle) * cos(turn_angle)) +
+                cross(half_normal, lobe_tangent) * (sin(tilt_angle) * sin(turn_angle)) +
+            half_normal * cos(tilt_angle)
+        );
+        if (dot(half_vector, direction) < -1e-3f) half_normal = half_vector;
     }
-    float eta = front ? 1.0f / s.ior : s.ior;      // the side it comes from over the other one
-    float F = fresnel_dielectric(dot(N, d), 1.0f / eta);
-    b.R = reflect(d, N); if (dot(b.R, s.Ng) <= 0.0f) b.R = reflect(d, s.Ng);
-    b.D = refract(d, N, eta); if (dot(b.D, b.D) < 0.5f) { b.D = refract(d, s.Ng, eta); F = 1.0f; }
-    if (dot(b.D, s.Ng) >= -1e-4f) b.D = dot(b.D, b.D) < 0.5f ? d : normalize(b.D - s.Ng * (dot(b.D, s.Ng) + 1e-3f));
-    bool tinted = (s.gflags & (MF_TINTED | MF_NO_MIRROR)) != 0u;
-    b.r = (s.gflags & MF_NO_MIRROR) ? float3(0.0f) : F * (tinted ? s.base : float3(1.0f));
-    b.t = (s.gflags & MF_NO_MIRROR) ? (F >= 1.0f ? float3(0.0f) : s.base) : (1.0f - F) * (tinted ? s.base : sqrt(max(s.base, 0.0f)));
-    return b;
+    float ior_ratio = is_front ? 1.0f / surface.ior : surface.ior; // of the side that it comes from over the other one
+    float mirrored_share_of_light = fresnel_dielectric(dot(half_normal, direction), 1.0f / ior_ratio);
+    bent_rays.mirrored_direction = reflect(direction, half_normal);
+    if (dot(bent_rays.mirrored_direction, surface.face_normal) <= 0.0f)
+        bent_rays.mirrored_direction = reflect(direction, surface.face_normal);
+    bent_rays.bent_direction = refract(direction, half_normal, ior_ratio);
+    if (dot(bent_rays.bent_direction, bent_rays.bent_direction) < 0.5f) {
+        bent_rays.bent_direction = refract(direction, surface.face_normal, ior_ratio);
+        mirrored_share_of_light = 1.0f;
+    }
+    if (dot(bent_rays.bent_direction, surface.face_normal) >= -1e-4f)
+        bent_rays.bent_direction = dot(bent_rays.bent_direction, bent_rays.bent_direction) < 0.5f
+            ? direction
+            : normalize(
+                  bent_rays.bent_direction - surface.face_normal * (dot(
+                      bent_rays.bent_direction, surface.face_normal
+                  ) + 1e-3f)
+              );
+    bool is_tinted = (surface.material_flags & (MF_TINTED | MF_NO_MIRROR)) != 0u;
+    bent_rays.mirrored_share = (surface.material_flags & MF_NO_MIRROR)
+        ? float3(0.0f)
+        : mirrored_share_of_light * (is_tinted ? surface.base_color : float3(1.0f));
+    bent_rays.bent_share = (surface.material_flags & MF_NO_MIRROR)
+        ? (mirrored_share_of_light >= 1.0f ? float3(0.0f) : surface.base_color)
+        : (1.0f - mirrored_share_of_light) * (is_tinted ? surface.base_color : sqrt(max(surface.base_color, 0.0f)));
+    return bent_rays;
 }
-inline float2 bend_u(uint si, uint n) { return float2(radical_inverse(si), float(si) / float(n)); }
-inline float3 beer(thread const Surf& s, bool front, float t) { return front ? float3(1.0f) : exp(-s.sigma * t); }
+
+inline float2 numbers_of_sample(uint sample_index, uint sample_count) {
+    return float2(radical_inverse(sample_index), float(sample_index) / float(sample_count));
+}
+
+inline float3 light_after_way(thread const Surface& surface, bool is_front, float way_length) {
+    return is_front ? float3(1.0f) : exp(-surface.absorption * way_length);
+}
 #endif
-#if defined(ZN_BEND) || defined(ZN_LAMPSEE)
-// an area lamp that mirrors show (scene.json: "glossy": true, from Blender's Ray Visibility > Glossy; without the entry it is not shown)
-inline bool lamp_mirrored(GLight l) { return lamp_type(l) < 1.5f && l.nl.w < -2.5f; }
-// what a ray sees of the lamps themselves, from t0 to tmax. all: a ray that has been in glass; else a mirror ray (ZN_LAMPSEE), which sees `lamp_mirrored` ones.
-// (On other ways lamps are not seen: their light is worked out at the surfaces)
-// (fat: how wide rough glass has made the ray. The lamp gets soft edges to match: a few rays would hit or miss it by chance)
-inline float soft_in(float x, float half_w, float blur) { return blur < 1e-3f * half_w ? float(abs(x) <= half_w) : saturate((x + half_w) / blur + 0.5f) - saturate((x - half_w) / blur + 0.5f); }
-inline float3 lamps_seen(thread const Scn& S, float3 o, float3 d, float tmax, float fat, float t0 = 0.0f, bool all = true) {
-    float3 L = float3(0.0f);
-    for (uint i = 0; i < S.F->nlights; ++i) {
-        GLight l = S.lights[i];
-        if (lamp_type(l) < 1.5f) {
-            if (!all && !lamp_mirrored(l)) continue;
-            float c = dot(d, l.nl.xyz); if (c >= -1e-5f) continue;
-            float t = dot(l.c.xyz - o, l.nl.xyz) / c; if (t <= t0 || t >= tmax) continue;
-            float3 q = o + d * t - l.c.xyz; float x = dot(q, l.u.xyz) / max(dot(l.u.xyz, l.u.xyz), 1e-12f), y = dot(q, l.v.xyz) / max(dot(l.v.xyz, l.v.xyz), 1e-12f);
-            float w = 4.0f * fat * t, lu = length(l.u.xyz), lv = length(l.v.xyz);
-            if (lamp_type(l) > 0.5f) { float ra = 0.5f * (lu + lv); L += l.rad.rgb * saturate((1.0f - sqrt(x * x + y * y)) * ra / max(w, 1e-4f * ra) + 0.5f) * (ra * ra / (ra * ra + 0.25f * w * w)); }
-            else L += l.rad.rgb * soft_in(x * lu, lu, w) * soft_in(y * lv, lv, w);
-        } else if (all && l.v.w > 0.0f && lamp_type(l) < 2.5f) {
-            float3 q = l.c.xyz - o; float t = dot(q, d); if (t <= 0.0f || t >= tmax) continue;
-            float w = 2.0f * fat * t, r2 = l.v.w * l.v.w + w * w;
-            if (dot(q, q) - t * t < r2) L += l.rad.rgb / (PI * r2);
+#if defined(ZN_SOLID_GLASS) || defined(ZN_MIRRORS_SHOW_LAMPS)
+// An area lamp that mirrors show (Blender's Ray Visibility > Glossy).
+inline bool is_shown_in_mirrors(LampRecord lamp) {
+    return kind_of_lamp(lamp) < 1.5f && lamp.direction_and_cone.w < -2.5f;
+}
+
+// What a ray sees of the lamps themselves, between two distances. `sees_all`: a ray that has been in glass; else a
+// mirror ray (ZN_MIRRORS_SHOW_LAMPS), which sees only those that mirrors show. (On other ways lamps are not seen: their
+// light is worked out at the surfaces.) `spread`: how wide rough glass has made the ray. The lamp gets soft edges to
+// match; a few rays would hit or miss it by chance.
+inline float part_inside(float offset_from_edge, float half_width, float blur) {
+    return blur < 1e-3f * half_width
+        ? float(abs(offset_from_edge) <= half_width)
+        : saturate((offset_from_edge + half_width) / blur + 0.5f) - saturate(
+            (offset_from_edge - half_width) / blur + 0.5f
+        );
+}
+
+inline float3 light_of_seen_lamps(
+    thread const Scene& scene, float3 origin, float3 direction, float to_distance, float cone_spread,
+    float from_distance = 0.0f, bool sees_all = true
+) {
+    float3 light = float3(0.0f);
+    for (uint lamp_index = 0; lamp_index < scene.frame->lamp_count; ++lamp_index) {
+        LampRecord lamp = scene.lamps[lamp_index];
+        if (kind_of_lamp(lamp) < 1.5f) {
+            if (!sees_all && !is_shown_in_mirrors(lamp)) continue;
+            float cos_lamp = dot(direction, lamp.direction_and_cone.xyz);
+            if (cos_lamp >= -1e-5f) continue;
+            float distance = dot(lamp.center_and_kind.xyz - origin, lamp.direction_and_cone.xyz) / cos_lamp;
+            if (distance <= from_distance || distance >= to_distance) continue;
+            float3 from_center = origin + direction * distance - lamp.center_and_kind.xyz;
+            float part_u = dot(from_center, lamp.side_u_and_shadow.xyz) /
+                max(dot(lamp.side_u_and_shadow.xyz, lamp.side_u_and_shadow.xyz), 1e-12f),
+                  part_v = dot(from_center, lamp.side_v_and_radius.xyz) /
+                max(dot(lamp.side_v_and_radius.xyz, lamp.side_v_and_radius.xyz), 1e-12f);
+            float blur = 4.0f * cone_spread * distance, half_u = length(lamp.side_u_and_shadow.xyz),
+                  half_v = length(lamp.side_v_and_radius.xyz);
+            if (kind_of_lamp(lamp) > 0.5f) {
+                float mean_radius = 0.5f * (half_u + half_v);
+                light += lamp.radiance_and_blend.rgb *
+                    saturate((1.0f - sqrt(
+                        part_u * part_u + part_v * part_v
+                    )) * mean_radius / max(blur, 1e-4f * mean_radius) +
+                             0.5f) *
+                    (mean_radius * mean_radius / (mean_radius * mean_radius + 0.25f * blur * blur));
+            } else
+                light += lamp.radiance_and_blend.rgb * part_inside(part_u * half_u, half_u, blur) *
+                    part_inside(part_v * half_v, half_v, blur);
+        } else if (sees_all && lamp.side_v_and_radius.w > 0.0f && kind_of_lamp(lamp) < 2.5f) {
+            float3 from_center = lamp.center_and_kind.xyz - origin;
+            float distance = dot(from_center, direction);
+            if (distance <= 0.0f || distance >= to_distance) continue;
+            float blur = 2.0f * cone_spread * distance,
+                  radius_squared = lamp.side_v_and_radius.w * lamp.side_v_and_radius.w + blur * blur;
+            if (dot(from_center, from_center) - distance * distance < radius_squared)
+                light += lamp.radiance_and_blend.rgb / (PI * radius_squared);
         }
     }
-    return L;
+    return light;
 }
 #endif
 
-#ifdef ZN_BEND
-// a lamp's light goes straight through solid glass, dimmed by what each face mirrors away and by the colour: the light arrives, but it is not gathered into a bright spot (no caustics)
-float3 bend_shadow(thread const Scn& S, thread const Hit& h, float3 d) {
-    Surf s = surface(S, h, d, h.t, Look{ 0.0f, float4(0.0f) });
-    float F = (s.gflags & MF_NO_MIRROR) ? 0.0f : fresnel_dielectric(dot(s.N, d), s.ior);
-    // (a face met at a slant throws the light aside: a ball's shadow is light in the middle and dark at the rim, half as dark as a solid one's on the whole, as Cycles has it)
-    float c = abs(dot(s.N, d)); F = 1.0f - (1.0f - F) * mix(1.0f, c, saturate(2.0f * (s.ior - 1.0f)));
-    return s.behind + s.bsdf * s.transmission * (1.0f - F) * ((s.gflags & (MF_TINTED | MF_NO_MIRROR)) ? s.base : sqrt(max(s.base, 0.0f)));
+#ifdef ZN_SOLID_GLASS
+// A lamp's light goes straight through solid glass, dimmed by what each face mirrors away and by the colour: the light
+// arrives, but it is not gathered into a bright spot (no caustics).
+float3 light_through_solid_glass(thread const Scene& scene, thread const Hit& hit, float3 direction) {
+    Surface surface = surface_at(scene, hit, direction, hit.distance, RayView{0.0f, float4(0.0f)});
+    float mirrored_share = (surface.material_flags & MF_NO_MIRROR)
+        ? 0.0f
+        : fresnel_dielectric(dot(surface.normal, direction), surface.ior);
+    // (A face met at a slant throws the light aside. So a ball's shadow is light in the middle and dark at the rim,
+    // half as dark as a solid one's on the whole, as Cycles has it.)
+    float cos_normal = abs(dot(surface.normal, direction));
+    mirrored_share = 1.0f - (1.0f - mirrored_share) * mix(1.0f, cos_normal, saturate(2.0f * (surface.ior - 1.0f)));
+    return surface.behind +
+        surface.surface_weight * surface.transmission * (1.0f - mirrored_share) *
+        ((surface.material_flags & (MF_TINTED | MF_NO_MIRROR)) ? surface.base_color
+                                                               : sqrt(max(surface.base_color, 0.0f)));
 }
 #endif

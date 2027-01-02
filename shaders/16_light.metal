@@ -1,220 +1,338 @@
-// Light that comes straight from a source: the sky by direction, the sun's and the lamps' highlights (GGX), and `light_irr`: what one lamp gives a place, with its shadow ray or, where
-// the caller knows the shadow already, without. In: a place, its normal, a lamp. Out: light. Used by the pictures and by the light cache.
+// Light that comes straight from a source: the sky by direction, the sun's and the lamps' highlights (GGX), and
+// `light_of_lamp`: what one lamp gives a place, with its shadow ray or, where the caller knows the shadow already,
+// without. In: a place, its normal, a lamp. Out: light. Used by the pictures and by the stored light.
 
-inline float3 sky_cam(thread const Scn& S, texture2d<float> sky, float3 d) {
-    if (fl(*S.F) & F_SKY) return sky.sample(smp_clamp, equirect_uv(d)).rgb * S.F->sky_strength;
-    if (fl(*S.F) & F_AMBIENT) return S.F->ambient.rgb;
-    return float3(0.0f);
-}
-// what non-camera rays see when they leave the scene
-inline float3 sky_light(thread const Scn& S, texture2d<float> skyl, float3 d) {
-    if (fl(*S.F) & F_AMBIENT) return S.F->ambient.rgb;
-    if (fl(*S.F) & F_SKY) return skyl.sample(smp_clamp, equirect_uv(d)).rgb * S.F->sky_strength;
+inline float3 sky_of_camera(thread const Scene& scene, texture2d<float> sky, float3 direction) {
+    if (flags_of(*scene.frame) & F_SKY)
+        return sky.sample(clamping_sampler, sky_uv(direction)).rgb * scene.frame->sky_strength;
+    if (flags_of(*scene.frame) & F_AMBIENT) return scene.frame->ambient_light.rgb;
     return float3(0.0f);
 }
 
-// The GGX lobe's directional albedo, split over f0: Es = f0 x + y (Karis' split sum), from a table integrated at startup
-// (render.rs, dfg_table: 32 x 32 over NoV and roughness, height-correlated Smith, the shader's own D and Vis). the
-// curve fit used before fell to 0 for rough surfaces seen at a flat angle (roughness 0.95, NoV 0.3: 0.010 where the
-// integral with the lost multiple scattering is 0.03), which made the eave a third too dark against Cycles.
-#define DFG_N 32
-inline float2 env_brdf(thread const Scn& S, float NoV, float rough) {
-    float x = saturate(NoV) * float(DFG_N) - 0.5f, y = saturate(rough) * float(DFG_N) - 0.5f;
-    x = clamp(x, 0.0f, float(DFG_N - 1)); y = clamp(y, 0.0f, float(DFG_N - 1));
-    uint i = min(uint(x), uint(DFG_N - 2)), j = min(uint(y), uint(DFG_N - 2));
-    float fx = x - float(i), fy = y - float(j);
-    device const float2* t = S.dfg + j * DFG_N + i;
-    return mix(mix(t[0], t[1], fx), mix(t[DFG_N], t[DFG_N + 1], fx), fy);
+// What all rays but the camera's see when they leave the scene.
+inline float3 sky_of_other_rays(thread const Scene& scene, texture2d<float> sky_for_light, float3 direction) {
+    if (flags_of(*scene.frame) & F_AMBIENT) return scene.frame->ambient_light.rgb;
+    if (flags_of(*scene.frame) & F_SKY)
+        return sky_for_light.sample(clamping_sampler, sky_uv(direction)).rgb * scene.frame->sky_strength;
+    return float3(0.0f);
 }
-// light that bounces between the microfacets (lost in the single-scattering lobe), as a factor on it: 1 + f0 (1 - E) / E
-inline float3 ms_gain(float3 f0, float2 eb) { return 1.0f + f0 * (1.0f / max(eb.x + eb.y, 0.05f) - 1.0f); }
-inline float3 spec_albedo(float3 f0, float2 eb) { return (f0 * eb.x + eb.y) * ms_gain(f0, eb); }
-// The mirror share of a rough surface, where the light around it stands in for a mirror ray. A bump or normal map can turn the normal so far that the view
-// would mirror into the surface: seen at such a flat angle the share grows many times too large (blue sky in a roof's grooves). As for metal in `surface`, the normal is turned
-// back until the mirrored ray just clears the face, and what part of the lobe still points into the face is left out. A surface without a bump keeps its share exactly.
-#ifndef ROUGH_CUT
-#define ROUGH_CUT 0.3f
-#endif
-inline float3 rough_albedo(thread const Scn& S, thread const Surf& s, float3 d, float3 f0, float3 Es) {
-    float c = dot(s.N, s.Ng);
-#ifdef ROUGH_OFF     // (a test: the share as it was)
-    return Es;
-#endif
-    if (c > 0.9999f) return Es;
-    float3 N = shine_normal(s.N, s.Ng, d); c = dot(N, s.Ng);
-    if (s.lobe == LOBE_PRINCIPLED) Es = min(Es, spec_albedo(f0, env_brdf(S, max(-dot(N, d), 1e-4f), s.rough)));
-    return Es * (1.0f - ROUGH_CUT * sqrt(saturate(1.0f - c * c)));
+
+// How much light a rough mirror sends back in all, as f0 * x + y (Karis' split sum), from a table made at the start
+// (src/records/reflectance_table.rs: 32 x 32 over the cosine of the view and the roughness, height-correlated Smith,
+// the same D and V as below). A fitted curve fell to 0 for rough surfaces seen at a flat angle (roughness 0.95, cosine
+// 0.3: 0.010, and the integral with the lost multiple scattering is 0.03), which made eaves a third too dark against
+// Cycles.
+#define REFLECTANCE_TABLE_SIDE 32
+
+inline float2 reflectance_of_lobe(thread const Scene& scene, float cos_view, float roughness) {
+    float column_at = saturate(cos_view) * float(REFLECTANCE_TABLE_SIDE) - 0.5f,
+          row_at = saturate(roughness) * float(REFLECTANCE_TABLE_SIDE) - 0.5f;
+    column_at = clamp(column_at, 0.0f, float(REFLECTANCE_TABLE_SIDE - 1));
+    row_at = clamp(row_at, 0.0f, float(REFLECTANCE_TABLE_SIDE - 1));
+    uint column = min(uint(column_at), uint(REFLECTANCE_TABLE_SIDE - 2)),
+         row = min(uint(row_at), uint(REFLECTANCE_TABLE_SIDE - 2));
+    float within_x = column_at - float(column), within_y = row_at - float(row);
+    device const float2* table_entry = scene.reflectance_table + row * REFLECTANCE_TABLE_SIDE + column;
+    return mix(
+        mix(table_entry[0], table_entry[1], within_x),
+        mix(table_entry[REFLECTANCE_TABLE_SIDE], table_entry[REFLECTANCE_TABLE_SIDE + 1], within_x), within_y
+    );
 }
-inline float3 fresnel_schlick(float3 f0, float3 f90, float c) { float k = pow(1.0f - saturate(c), 5.0f); return f0 + (f90 - f0) * k; }
-inline float3 ggx_spec(float3 N, float3 V, float3 L, float rough, float3 f0, float3 f90 = float3(1.0f)) {
-    float a = max(rough * rough, 0.01f);
-    float3 H = normalize(V + L);
-    float NoH = saturate(dot(N, H)), NoV = max(dot(N, V), 1e-4f), NoL = max(dot(N, L), 1e-4f), VoH = saturate(dot(V, H));
-    float a2 = a * a;
-    float dd = NoH * NoH * (a2 - 1.0f) + 1.0f;
-    float D = a2 / (PI * dd * dd);
-    float gv = NoL * sqrt(NoV * NoV * (1.0f - a2) + a2), gl = NoV * sqrt(NoL * NoL * (1.0f - a2) + a2);
-    float Vis = 0.5f / max(gv + gl, 1e-6f);    // height-correlated Smith / (4 NoL NoV)
+
+// Light that bounces between the microfacets, which the single bounce loses, as a factor on it: 1 + f0 (1 - E) / E.
+inline float3 gain_of_more_bounces(float3 f0, float2 reflectance) {
+    return 1.0f + f0 * (1.0f / max(reflectance.x + reflectance.y, 0.05f) - 1.0f);
+}
+
+inline float3 reflectance_with_f0(float3 f0, float2 reflectance) {
+    return (f0 * reflectance.x + reflectance.y) * gain_of_more_bounces(f0, reflectance);
+}
+
+// The mirror share of a rough surface, where the light around it stands in for a mirror ray. A bump or a normal map can
+// turn the normal so far that the view would mirror into the surface: seen at such a flat angle the share grows many
+// times too large (blue sky in a roof's grooves). As for metal in `surface_at`, the normal is turned back until the
+// mirrored ray just clears the face, and what part of the lobe still points into the face is left out. A surface
+// without a bump keeps its share exactly.
+#ifndef LOST_SHARE_OF_TURNED_LOBE
+#define LOST_SHARE_OF_TURNED_LOBE 0.3f
+#endif
+inline float3 mirrored_share_of_rough(
+    thread const Scene& scene, thread const Surface& surface, float3 direction, float3 f0, float3 share
+) {
+    float cos_turned = dot(surface.normal, surface.face_normal);
+#ifdef KEEP_SHARE_OF_TURNED_LOBE // (a test: the share as it was)
+    return share;
+#endif
+    if (cos_turned > 0.9999f) return share;
+    float3 mirror_normal = normal_for_mirror(surface.normal, surface.face_normal, direction);
+    cos_turned = dot(mirror_normal, surface.face_normal);
+    if (surface.lobe == LOBE_PRINCIPLED)
+        share =
+            min(share,
+                reflectance_with_f0(
+                    f0, reflectance_of_lobe(scene, max(-dot(mirror_normal, direction), 1e-4f), surface.roughness)
+                ));
+    return share * (1.0f - LOST_SHARE_OF_TURNED_LOBE * sqrt(saturate(1.0f - cos_turned * cos_turned)));
+}
+
+// `f0`: what a surface mirrors when seen straight on, `f90`: at a grazing angle (the usual names).
+inline float3 fresnel_schlick(float3 f0, float3 f90, float cos_angle) {
+    float grazing_share = pow(1.0f - saturate(cos_angle), 5.0f);
+    return f0 + (f90 - f0) * grazing_share;
+}
+
+inline float3
+ggx_highlight(float3 normal, float3 to_eye, float3 to_light, float roughness, float3 f0, float3 f90 = float3(1.0f)) {
+    float alpha = max(roughness * roughness, 0.01f);
+    float3 half_way = normalize(to_eye + to_light);
+    float NoH = saturate(dot(normal, half_way)), NoV = max(dot(normal, to_eye), 1e-4f),
+          NoL = max(dot(normal, to_light), 1e-4f), VoH = saturate(dot(to_eye, half_way));
+    float alpha_squared = alpha * alpha;
+    float denominator = NoH * NoH * (alpha_squared - 1.0f) + 1.0f;
+    float D = alpha_squared / (PI * denominator * denominator);
+    float smith_view = NoL * sqrt(NoV * NoV * (1.0f - alpha_squared) + alpha_squared),
+          smith_light = NoV * sqrt(NoL * NoL * (1.0f - alpha_squared) + alpha_squared);
+    float Vis = 0.5f / max(smith_view + smith_light, 1e-6f); // height-correlated Smith, divided by 4 NoL NoV
     return D * Vis * fresnel_schlick(f0, f90, VoH);
 }
-inline float3 tangent_dir(float3 N, float3 l) {
-    float3 t = abs(N.z) < 0.999f ? normalize(cross(float3(0, 0, 1), N)) : float3(1, 0, 0);
-    float3 b = cross(N, t);
-    return normalize(t * l.x + b * l.y + N * l.z);
-}
-inline float2 concentric(float2 u) {
-    float a = 2.0f * u.x - 1.0f, b = 2.0f * u.y - 1.0f;
-    if (a == 0.0f && b == 0.0f) return float2(0.0f);
-    float r, ph;
-    if (abs(a) > abs(b)) { r = a; ph = (PI / 4.0f) * (b / a); } else { r = b; ph = PI / 2.0f - (PI / 4.0f) * (a / b); }
-    return r * float2(cos(ph), sin(ph));
+
+inline float3 direction_around(float3 normal, float3 local_direction) {
+    float3 tangent = abs(normal.z) < 0.999f ? normalize(cross(float3(0, 0, 1), normal)) : float3(1, 0, 0);
+    float3 bitangent = cross(normal, tangent);
+    return normalize(tangent * local_direction.x + bitangent * local_direction.y + normal * local_direction.z);
 }
 
-// irradiance at P (normal N) from a one-sided Lambertian polygon (no shadow), exact: the polygon's form factor
-// after clipping it to the point's horizon, E = L / 2 * |sum_i theta_i (N . G_i)| (Lambert's polygon formula)
-// EEVEE's light threshold reproduced (--light-threshold): l.p.w = influence radius R (0: none, physical)
-inline float light_window(GLight l, float3 P) {
-    if (l.p.w <= 0.0f) return 1.0f;
-    float x = length_squared(P - l.c.xyz) / (l.p.w * l.p.w);
-    float t = saturate(1.0f - x * x);
-    return t * t;
-}
-// base: the light that is there without this lamp. a rectangle so far away or so faint that the sum over its corners and its middle taken as a point are the same
-// to 1/1000 of that light needs no corners (0: always the corners)
-float3 polygon_irradiance(float3 P, float3 N, GLight l, float base = 0.0f) {
-    float3 dc = P - l.c.xyz;
-    if (dot(dc, l.nl.xyz) <= 0.0f) return float3(0.0f);
-    float win = light_window(l, P);
-    if (win <= 0.0f) return float3(0.0f);
-    if (base > 0.0f && lamp_type(l) < 0.5f) {
-        float up = -dot(N, dc), rim = abs(dot(N, l.u.xyz)) + abs(dot(N, l.v.xyz));
-        if (up + rim <= 0.0f) return float3(0.0f);
-        if (up > rim) {       // (all of it above the surface's horizon)
-            float uu = length_squared(l.u.xyz), vv = length_squared(l.v.xyz), d2 = length_squared(dc);
-            float3 e = l.rad.rgb * (4.0f * sqrt(uu * vv) * up * dot(dc, l.nl.xyz) / (d2 * d2) * win);
-            if (max3(e.x, e.y, e.z) * (uu + vv) < 0.001f * base * d2) return e;
-        }
-    }
-    float3 q[8];
-    int nq;
-    if (lamp_type(l) < 0.5f) {
-        nq = 4;
-        q[0] = -dc - l.u.xyz - l.v.xyz; q[1] = -dc + l.u.xyz - l.v.xyz; q[2] = -dc + l.u.xyz + l.v.xyz; q[3] = -dc - l.u.xyz + l.v.xyz;
+inline float2 point_on_disc(float2 random) {
+    float x = 2.0f * random.x - 1.0f, y = 2.0f * random.y - 1.0f;
+    if (x == 0.0f && y == 0.0f) return float2(0.0f);
+    float radius, angle;
+    if (abs(x) > abs(y)) {
+        radius = x;
+        angle = (PI / 4.0f) * (y / x);
     } else {
-        // a disk (or ellipse) as the regular octagon of the same area
-        nq = 8;
-        const float k = 1.0539150f;   // sqrt(pi / (2 sqrt 2)): an octagon of circumradius k has the ellipse's area
-        for (int i = 0; i < 8; ++i) {
-            float a = float(i) * (PI / 4.0f);
-            q[i] = -dc + k * (cos(a) * l.u.xyz + sin(a) * l.v.xyz);
-        }
+        radius = y;
+        angle = PI / 2.0f - (PI / 4.0f) * (x / y);
     }
-    float3 r[12];
-    int n = 0;
-    // The same sums with each corner's dot product and unit vector computed once, and no whole-number division
-    float d0 = dot(N, q[0]), da = d0;
-    for (int i = 0; i < nq; ++i) {
-        bool last = i + 1 == nq;
-        float3 a = q[i], b = q[last ? 0 : i + 1];
-        float db = last ? d0 : dot(N, b);
-        if (da >= 0.0f) r[n++] = a;
-        if ((da >= 0.0f) != (db >= 0.0f)) r[n++] = a + (b - a) * (da / (da - db));
-        da = db;
-    }
-    if (n < 3) return float3(0.0f);
-    float sum = 0.0f;
-    float3 a0 = normalize(r[0]), a = a0;
-    for (int i = 0; i < n; ++i) {
-        float3 b = i + 1 == n ? a0 : normalize(r[i + 1]);
-        float3 g = cross(a, b);
-        float gl = length(g);
-        if (gl > 1e-7f) sum += acos(clamp(dot(a, b), -1.0f, 1.0f)) * dot(N, g / gl);
-        a = b;
-    }
-    return l.rad.rgb * (0.5f * abs(sum) * win);
+    return radius * float2(cos(angle), sin(angle));
 }
 
-// a lamp's corners and its middle, just inside
-constant float2 LAMP_PTS[5] = { float2(0.03f, 0.03f), float2(0.97f, 0.97f), float2(0.03f, 0.97f), float2(0.97f, 0.03f), float2(0.5f, 0.5f) };
-// the point of light l that a shadow ray from P aims at, for the 2D point u
-inline void light_target(GLight l, float3 P, float2 u, thread float3& target) {
-    if (lamp_type(l) < 1.5f) {
-        float2 c = 2.0f * u - 1.0f;
-        if (lamp_type(l) > 0.5f) c = concentric(u);
-        target = l.c.xyz + c.x * l.u.xyz + c.y * l.v.xyz;
+// EEVEE's cutoff of weak light (--light-threshold): a lamp ends at a distance (0: never).
+inline float window_of_lamp(LampRecord lamp, float3 place) {
+    if (lamp.slot_area_and_cutoff.w <= 0.0f) return 1.0f;
+    float distance_squared =
+        length_squared(place - lamp.center_and_kind.xyz) / (lamp.slot_area_and_cutoff.w * lamp.slot_area_and_cutoff.w);
+    float rest_of_range = saturate(1.0f - distance_squared * distance_squared);
+    return rest_of_range * rest_of_range;
+}
+
+// The light at a place from a one-sided surface that shines evenly, without a shadow, exact: the polygon is cut at the
+// place's horizon, then E = L / 2 * |sum of angle_i * (N . G_i)| over its sides (Lambert's formula). `other_light`:
+// what is there without this lamp. A rectangle so far away or so faint that its middle taken as a point gives the same
+// to 1/1000 of that light needs no corners (0: always the corners).
+float3 light_of_area(float3 place, float3 normal, LampRecord lamp, float other_light = 0.0f) {
+    float3 from_lamp = place - lamp.center_and_kind.xyz;
+    if (dot(from_lamp, lamp.direction_and_cone.xyz) <= 0.0f) return float3(0.0f);
+    float distance_window = window_of_lamp(lamp, place);
+    if (distance_window <= 0.0f) return float3(0.0f);
+    if (other_light > 0.0f && kind_of_lamp(lamp) < 0.5f) {
+        float height = -dot(normal, from_lamp),
+              half_extent = abs(dot(normal, lamp.side_u_and_shadow.xyz)) + abs(dot(normal, lamp.side_v_and_radius.xyz));
+        if (height + half_extent <= 0.0f) return float3(0.0f);
+        if (height > half_extent) { // (all of it above the surface's horizon)
+            float side_u_squared = length_squared(lamp.side_u_and_shadow.xyz),
+                  side_v_squared = length_squared(lamp.side_v_and_radius.xyz),
+                      distance_squared = length_squared(from_lamp);
+            float3 light = lamp.radiance_and_blend.rgb *
+                (4.0f * sqrt(side_u_squared * side_v_squared) * height * dot(from_lamp, lamp.direction_and_cone.xyz) /
+                 (distance_squared * distance_squared) * distance_window);
+            if (max3(light.x, light.y, light.z) * (side_u_squared + side_v_squared) <
+                0.001f * other_light * distance_squared)
+                return light;
+        }
+    }
+    float3 corners[8];
+    int corner_count;
+    if (kind_of_lamp(lamp) < 0.5f) {
+        corner_count = 4;
+        corners[0] = -from_lamp - lamp.side_u_and_shadow.xyz - lamp.side_v_and_radius.xyz;
+        corners[1] = -from_lamp + lamp.side_u_and_shadow.xyz - lamp.side_v_and_radius.xyz;
+        corners[2] = -from_lamp + lamp.side_u_and_shadow.xyz + lamp.side_v_and_radius.xyz;
+        corners[3] = -from_lamp - lamp.side_u_and_shadow.xyz + lamp.side_v_and_radius.xyz;
+    } else {
+        // a disk or an ellipse as the regular octagon of the same area
+        corner_count = 8;
+        // sqrt(pi / (2 sqrt 2)): an octagon whose corners are this far out has the ellipse's area
+        const float corner_distance = 1.0539150f;
+        for (int corner_index = 0; corner_index < 8; ++corner_index) {
+            float corner_angle = float(corner_index) * (PI / 4.0f);
+            corners[corner_index] = -from_lamp +
+                corner_distance * (cos(corner_angle) * lamp.side_u_and_shadow.xyz +
+                    sin(corner_angle) * lamp.side_v_and_radius.xyz);
+        }
+    }
+    float3 cut_corners[12];
+    int cut_count = 0;
+    // (each corner's dot product and unit vector are computed once)
+    float first_height = dot(normal, corners[0]), height_here = first_height;
+    for (int corner_index = 0; corner_index < corner_count; ++corner_index) {
+        bool is_last = corner_index + 1 == corner_count;
+        float3 corner_here = corners[corner_index], next_corner = corners[is_last ? 0 : corner_index + 1];
+        float height_next = is_last ? first_height : dot(normal, next_corner);
+        if (height_here >= 0.0f) cut_corners[cut_count++] = corner_here;
+        if ((height_here >= 0.0f) != (height_next >= 0.0f))
+            cut_corners[cut_count++] =
+                corner_here + (next_corner - corner_here) * (height_here / (height_here - height_next));
+        height_here = height_next;
+    }
+    if (cut_count < 3) return float3(0.0f);
+    float sum = 0.0f;
+    float3 first_corner_direction = normalize(cut_corners[0]), corner_here = first_corner_direction;
+    for (int corner_index = 0; corner_index < cut_count; ++corner_index) {
+        float3 next_corner = corner_index + 1 == cut_count
+            ? first_corner_direction : normalize(cut_corners[corner_index + 1]);
+        float3 normal_of_side = cross(corner_here, next_corner);
+        float length_of_normal = length(normal_of_side);
+        if (length_of_normal > 1e-7f)
+            sum += acos(
+                clamp(dot(corner_here, next_corner), -1.0f, 1.0f)
+            ) * dot(normal, normal_of_side / length_of_normal);
+        corner_here = next_corner;
+    }
+    return lamp.radiance_and_blend.rgb * (0.5f * abs(sum) * distance_window);
+}
+
+// A lamp's corners and its middle, just inside.
+constant float2 LAMP_TEST_POINTS[5] = {
+    float2(0.03f, 0.03f), float2(0.97f, 0.97f), float2(0.03f, 0.97f), float2(0.97f, 0.03f), float2(0.5f, 0.5f)
+};
+
+// The point of a lamp that a shadow ray aims at. `place` is where it starts, `random` two numbers.
+inline void aim_at_lamp(LampRecord lamp, float3 place, float2 random, thread float3& target) {
+    if (kind_of_lamp(lamp) < 1.5f) {
+        float2 on_lamp = 2.0f * random - 1.0f;
+        if (kind_of_lamp(lamp) > 0.5f) on_lamp = point_on_disc(random);
+        target = lamp.center_and_kind.xyz + on_lamp.x * lamp.side_u_and_shadow.xyz +
+            on_lamp.y * lamp.side_v_and_radius.xyz;
         return;
     }
-    target = l.c.xyz;
-    if (l.v.w > 0.0f) {
-        float3 L = normalize(l.c.xyz - P);
-        float3 t = abs(L.z) < 0.999f ? normalize(cross(float3(0, 0, 1), L)) : float3(1, 0, 0);
-        float2 c = concentric(u) * l.v.w;
-        target += t * c.x + cross(L, t) * c.y;
+    target = lamp.center_and_kind.xyz;
+    if (lamp.side_v_and_radius.w > 0.0f) {
+        float3 to_lamp = normalize(lamp.center_and_kind.xyz - place);
+        float3 disc_tangent = abs(to_lamp.z) < 0.999f ? normalize(cross(float3(0, 0, 1), to_lamp)) : float3(1, 0, 0);
+        float2 on_lamp = point_on_disc(random) * lamp.side_v_and_radius.w;
+        target += disc_tangent * on_lamp.x + cross(to_lamp, disc_tangent) * on_lamp.y;
     }
 }
 
-// Direct irradiance at P from light l (diffuse), with its shadow when the light casts one. u = this sample's 2D
-// point (the same for every pixel). Area: the exact unshadowed form factor times the visibility of one point on the
-// light (the ratio estimator: exact where nothing blocks it). Point/spot: I cos / r^2, shadow ray to a point of the
-// sphere. Ldir/Lint return the direction and the radiometric factor for the specular term (point and spot only).
-float3 light_irr(instance_acceleration_structure as, thread const Scn& S, GLight l, float3 P, float3 N, float3 Ng, float eps, float2 u, thread float3& Ldir, thread float& spec_ok, float3 known, thread float3& vis, float base = 0.0f) {
-    vis = float3(-1.0f);    // (nothing traced)
-    spec_ok = 0.0f;
-    float type = lamp_type(l);
-    float3 E;
+// The light that a lamp gives a matt surface, with its shadow when the lamp casts one. `random`: this sample's two
+// numbers, the same for every pixel. An area: the exact light without a shadow times the visibility of one point on the
+// lamp (exact where nothing blocks it). A point or spot: I cos / r^2, with a shadow ray to a point of its sphere; then
+// `to_lamp` and `has_highlight` serve the highlight.
+float3 light_of_lamp(
+    instance_acceleration_structure structure, thread const Scene& scene, LampRecord lamp, float3 place, float3 normal,
+    float3 face_normal, float ray_start_lift, float2 random, thread float3& to_lamp, thread float& has_highlight,
+    float3 known_visibility, thread float3& visibility, float other_light = 0.0f
+) {
+    visibility = float3(-1.0f); // (nothing traced)
+    has_highlight = 0.0f;
+    float lamp_kind = kind_of_lamp(lamp);
+    float3 light;
     float3 target;
-    if (type < 1.5f) {
-        E = polygon_irradiance(P, N, l, base);
-        if (max3(E.x, E.y, E.z) <= 0.0f || l.u.w < 0.5f) return E;
+    if (lamp_kind < 1.5f) {
+        light = light_of_area(place, normal, lamp, other_light);
+        if (max3(light.x, light.y, light.z) <= 0.0f || lamp.side_u_and_shadow.w < 0.5f) return light;
     } else {
-        float3 dl = l.c.xyz - P;
-        float r2 = max(dot(dl, dl), 1e-8f);
-        float3 L = dl * rsqrt(r2);
-        float cosN = dot(N, L);
-        if (cosN <= 0.0f || dot(Ng, L) <= 0.0f) return float3(0.0f);
-        float m = 1.0f;
-        if (type > 2.5f) {   // spot: cone with a smooth edge (blend)
-            float ca = dot(-L, l.nl.xyz);
-            if (any(l.u.xyz != 0.0f)) ca *= rsqrt(max(ca * ca + dot(L, l.u.xyz) * dot(L, l.u.xyz) + dot(L, l.v.xyz) * dot(L, l.v.xyz), 1e-12f));   // (stretched: an ellipse)
-            if (ca <= l.nl.w) return float3(0.0f);
-            if (l.rad.w > 0.0f) m = smoothstep(0.0f, 1.0f, (ca - l.nl.w) / l.rad.w);
+        float3 to_lamp_point = lamp.center_and_kind.xyz - place;
+        float distance_squared = max(dot(to_lamp_point, to_lamp_point), 1e-8f);
+        float3 direction = to_lamp_point * rsqrt(distance_squared);
+        float cos_normal = dot(normal, direction);
+        if (cos_normal <= 0.0f || dot(face_normal, direction) <= 0.0f) return float3(0.0f);
+        float in_cone = 1.0f;
+        if (lamp_kind > 2.5f) { // a spot: a cone with a soft edge
+            float cos_cone = dot(-direction, lamp.direction_and_cone.xyz);
+            // (stretched: an ellipse)
+            if (any(lamp.side_u_and_shadow.xyz != 0.0f))
+                cos_cone *= rsqrt(
+                    max(cos_cone * cos_cone +
+                            dot(direction, lamp.side_u_and_shadow.xyz) * dot(direction, lamp.side_u_and_shadow.xyz) +
+                            dot(direction, lamp.side_v_and_radius.xyz) * dot(direction, lamp.side_v_and_radius.xyz),
+                        1e-12f)
+                );
+            if (cos_cone <= lamp.direction_and_cone.w) return float3(0.0f);
+            if (lamp.radiance_and_blend.w > 0.0f)
+                in_cone = smoothstep(0.0f, 1.0f, (cos_cone - lamp.direction_and_cone.w) / lamp.radiance_and_blend.w);
         }
-        E = l.rad.rgb * (m * cosN / r2 * light_window(l, P));
-        Ldir = L; spec_ok = 1.0f;
-        if (l.u.w < 0.5f) return E;
+        light = lamp.radiance_and_blend.rgb * (in_cone * cos_normal / distance_squared * window_of_lamp(lamp, place));
+        to_lamp = direction;
+        has_highlight = 1.0f;
+        if (lamp.side_u_and_shadow.w < 0.5f) return light;
     }
-    if (known.x >= 0.0f) return E * known;      // (its visibility is known: no ray)
-    light_target(l, P, u, target);
-    float3 o = P + Ng * eps;
-    float3 dv = target - o;
-    float dist = length(dv);
-    if (dist <= 1e-6f) return E;
-    float3 T = transmittance(as, S, o, dv / dist, dist * 0.9999f, M_SH_OPAQUE, M_SH_TRANSP);
-    vis = T;
-    return E * T;
-}
-inline float3 light_irr(instance_acceleration_structure as, thread const Scn& S, GLight l, float3 P, float3 N, float3 Ng, float eps, float2 u, thread float3& Ldir, thread float& spec_ok) {
-    float3 vis;
-    return light_irr(as, S, l, P, N, Ng, eps, u, Ldir, spec_ok, float3(-1.0f), vis);
+    if (known_visibility.x >= 0.0f) return light * known_visibility; // (its visibility is known: no ray)
+    aim_at_lamp(lamp, place, random, target);
+    float3 ray_start = place + face_normal * ray_start_lift;
+    float3 shadow_way = target - ray_start;
+    float distance = length(shadow_way);
+    if (distance <= 1e-6f) return light;
+    float3 passed_light = transmittance(
+        structure, scene, ray_start, shadow_way / distance, distance * 0.9999f, MASK_SHADOW_OPAQUE, MASK_SHADOW_CLEAR
+    );
+    visibility = passed_light;
+    return light * passed_light;
 }
 
-#ifdef ZN_LAMPSEE
-// the shine of `lamp_mirrored` lamps on a surface too rough for a mirror ray: four points of the lamp, a shadow ray to one of them. (A lamp kept in the light cache is part of
-// `Lenv` there and left out here; smoother surfaces see the lamp with their mirror ray: no light twice)
-float3 lamps_shine(instance_acceleration_structure as, thread const Scn& S, thread const Surf& s, float3 V, float eps, float2 u, float3 f0, float3 f90) {
-    float3 L = 0.0f, o = s.P + s.Ng * eps;
-    for (uint i = 0; i < S.F->nlights; ++i) {
-        GLight l = S.lights[i]; if (!lamp_mirrored(l) || l.p.z > 0.5f) continue;
-        float3 c = 0.0f, to = 0.0f;
-        for (uint k = 0; k < 4u; ++k) {
-            float3 t; light_target(l, s.P, fract(u + float2(k & 1u, k >> 1) * 0.5f), t); if (k == 0u) to = t;
-            float3 dv = t - s.P; float r2 = max(dot(dv, dv), 1e-8f); dv *= rsqrt(r2); float cn = dot(s.N, dv), cl = -dot(dv, l.nl.xyz);
-            if (cn > 0.0f && cl > 0.0f && dot(s.Ng, dv) > 0.0f) c += ggx_spec(s.N, V, dv, s.rough, f0, f90) * (cn * cl / r2);
+inline float3 light_of_lamp(
+    instance_acceleration_structure structure, thread const Scene& scene, LampRecord lamp, float3 place, float3 normal,
+    float3 face_normal, float ray_start_lift, float2 random, thread float3& to_lamp, thread float& has_highlight
+) {
+    float3 visibility;
+    return light_of_lamp(
+        structure, scene, lamp, place, normal, face_normal, ray_start_lift, random, to_lamp, has_highlight,
+        float3(-1.0f),
+        visibility
+    );
+}
+
+#ifdef ZN_MIRRORS_SHOW_LAMPS
+// The shine of lamps that mirrors show, on a surface too rough for a mirror ray: four points of the lamp, a shadow ray
+// to one of them. (A lamp in the stored light is part of the light around and left out here. Smoother surfaces see the
+// lamp with their mirror ray. So no light comes twice.)
+float3 shine_of_lamps(
+    instance_acceleration_structure structure, thread const Scene& scene, thread const Surface& surface, float3 to_eye,
+    float ray_start_lift, float2 random, float3 f0, float3 f90
+) {
+    float3 light = 0.0f, ray_start = surface.place + surface.face_normal * ray_start_lift;
+    for (uint lamp_index = 0; lamp_index < scene.frame->lamp_count; ++lamp_index) {
+        LampRecord lamp = scene.lamps[lamp_index];
+        if (!is_shown_in_mirrors(lamp) || lamp.slot_area_and_cutoff.z > 0.5f) continue;
+        float3 shine_sum = 0.0f, target = 0.0f;
+        for (uint quarter_index = 0; quarter_index < 4u; ++quarter_index) {
+            float3 point;
+            aim_at_lamp(
+                lamp, surface.place, fract(random + float2(quarter_index & 1u, quarter_index >> 1) * 0.5f), point
+            );
+            if (quarter_index == 0u) target = point;
+            float3 to_lamp_point = point - surface.place;
+            float distance_squared = max(dot(to_lamp_point, to_lamp_point), 1e-8f);
+            to_lamp_point *= rsqrt(distance_squared);
+            float cos_normal = dot(surface.normal, to_lamp_point), cos_lamp = -dot(
+                to_lamp_point, lamp.direction_and_cone.xyz
+            );
+            if (cos_normal > 0.0f && cos_lamp > 0.0f && dot(surface.face_normal, to_lamp_point) > 0.0f)
+                shine_sum += ggx_highlight(surface.normal, to_eye, to_lamp_point, surface.roughness, f0, f90) *
+                    (cos_normal * cos_lamp / distance_squared);
         }
-        c *= 0.25f * l.p.y * l.rad.rgb; if (max3(c.x, c.y, c.z) < 1e-4f) continue;
-        if (l.u.w > 0.5f) { float3 dv = to - o; float r = max(length(dv), 1e-6f); c *= transmittance(as, S, o, dv / r, r * 0.9999f, M_SH_OPAQUE, M_SH_TRANSP); }
-        L += c;
+        shine_sum *= 0.25f * lamp.slot_area_and_cutoff.y * lamp.radiance_and_blend.rgb;
+        if (max3(shine_sum.x, shine_sum.y, shine_sum.z) < 1e-4f) continue;
+        if (lamp.side_u_and_shadow.w > 0.5f) {
+            float3 to_lamp_point = target - ray_start;
+            float distance = max(length(to_lamp_point), 1e-6f);
+            shine_sum *= transmittance(
+                structure, scene, ray_start, to_lamp_point / distance, distance * 0.9999f, MASK_SHADOW_OPAQUE,
+                MASK_SHADOW_CLEAR
+            );
+        }
+        light += shine_sum;
     }
-    return L;
+    return light;
 }
 #endif
